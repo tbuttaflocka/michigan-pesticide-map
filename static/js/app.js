@@ -1802,6 +1802,7 @@
     // Reflect state in the radio group (covers programmatic calls).
     const radio = document.querySelector(`input[name="choropleth"][value="${which}"]`);
     if (radio) radio.checked = true;
+    _refreshSectionBadges();
     refreshOverviewCardStates();   // keep the overview grid's on/off styling in sync
   }
 
@@ -2204,6 +2205,7 @@
     if (!drawn) { openAocModal(slug); return; }
     const cb = $('aoc-areas');
     if (cb) cb.checked = true;
+    _refreshSectionBadges();
     state.aoc.showAreas = true;
     renderAoc();
     const lyr = state.aoc.byId[slug];
@@ -5299,21 +5301,21 @@
     if (kind === 'tri') {
       const id = el.getAttribute('data-id');
       const cb = $('tri-sites');
-      if (cb && !cb.checked) { cb.checked = true; state.tri.showSites = true; await refreshTriSites(); }
+      if (cb && !cb.checked) { cb.checked = true; _refreshSectionBadges(); state.tri.showSites = true; await refreshTriSites(); }
       const m = state.tri.markerById && state.tri.markerById.get(id);
       if (m) { state.map.setView(m.getLatLng(), zoom); m.openPopup(); }
       else if (!Number.isNaN(lat)) state.map.setView([lat, lng], zoom);
     } else if (kind === 'contam') {
       const cb = $('contam-sites');
       if (cb && !cb.checked) {
-        cb.checked = true; state.contam.showSites = true;
+        cb.checked = true; _refreshSectionBadges(); state.contam.showSites = true;
         await loadContamination(); renderContamMarkers(); renderMarkerKeys();
       }
       if (!Number.isNaN(lat)) state.map.setView([lat, lng], zoom);
     } else if (kind === 'landfill') {
       const cb = $('landfill-sites');
       if (cb && !cb.checked) {
-        cb.checked = true; state.landfill.showSites = true;
+        cb.checked = true; _refreshSectionBadges(); state.landfill.showSites = true;
         await loadLandfills(); renderLandfillMarkers();
       }
       if (!Number.isNaN(lat)) state.map.setView([lat, lng], zoom);
@@ -6105,6 +6107,7 @@
     if (!state.tri.showSites) {
       state.tri.showSites = true;
       const cb = $('tri-sites'); if (cb) cb.checked = true;
+      _refreshSectionBadges();
       await refreshTriSites();
     } else if (!state.tri.loaded) {
       await refreshTriSites();
@@ -8653,42 +8656,35 @@
   }
 
   // ===================== Collapsible overlay sections =====================
-  // The Overlays panel groups toggles under .overlay-subhead headers (PFAS,
-  // Storage tanks, Land cover, Wind & drift). Each header collapses/expands the
-  // sibling elements that follow it (up to the next header) by toggling a
-  // display:none class — the elements stay in the DOM, so every existing toggle
-  // listener remains wired. State persists in localStorage; on ANY failure we
-  // default to expanded so the sidebar is never left unreadable.
-  const SECTION_LS_KEY = 'pm_overlay_sections_v1';
+  // Every group in the left sidebar has an .overlay-subhead.ov-sec-head header.
+  // It collapses/expands the sibling elements that follow it (up to the next
+  // header) by toggling a display:none class — the elements stay in the DOM, so
+  // every toggle listener remains wired and no layer is ever switched by
+  // collapsing. Open/closed state is deliberately not saved: every page load
+  // starts fully collapsed, apart from the groups a deep link opens.
   const _sections = [];   // subhead sections: { key, head, members:[el], badge }
   const _lgroups = [];    // per-layer groups: { key, label, input, chev, dot, members }
 
-  function _readSectionPrefs() {
-    try {
-      const raw = localStorage.getItem(SECTION_LS_KEY);
-      const o = raw ? JSON.parse(raw) : {};
-      return (o && typeof o === 'object') ? o : {};
-    } catch (e) { return {}; }
+  // Active layers inside a group: ticked overlay toggles (not sub-filters), or a
+  // county coloring other than "none".
+  function _activeCount(s) {
+    let n = 0;
+    for (const el of s.members) {
+      if (el.classList.contains('overlay-toggle')) {
+        const inp = el.querySelector('input[type=checkbox]');
+        if (inp && inp.checked) n++;
+      }
+      if (el.querySelector('input[name="choropleth"]:checked:not([value="none"])')) n++;
+    }
+    return n;
   }
-  function _writeSectionPrefs() {
-    try {
-      const o = {};
-      for (const s of _sections) o[s.key] = !s.head.classList.contains('ov-collapsed');
-      for (const g of _lgroups) o[g.key] = g.chev.getAttribute('aria-expanded') === 'true';
-      localStorage.setItem(SECTION_LS_KEY, JSON.stringify(o));
-    } catch (e) { /* non-persistent is acceptable */ }
+  function _refreshSectionBadges() {
+    for (const s of _sections) _updateSectionBadge(s);
   }
 
   function _updateSectionBadge(s) {
     const collapsed = s.head.classList.contains('ov-collapsed');
-    // Count only the ON main layer toggles (not sub-filter checkboxes).
-    let n = 0;
-    for (const el of s.members) {
-      if (el.classList && el.classList.contains('overlay-toggle')) {
-        const inp = el.querySelector('input[type=checkbox]');
-        if (inp && inp.checked) n++;
-      }
-    }
+    const n = _activeCount(s);
     if (collapsed && n > 0) {
       s.badge.textContent = String(n);
       s.badge.hidden = false;
@@ -8709,13 +8705,15 @@
   function initSectionCollapse() {
     const heads = document.querySelectorAll('.overlay-subhead.ov-sec-head');
     if (!heads.length) return;
-    const prefs = _readSectionPrefs();
     heads.forEach((head) => {
       const members = [];
       let el = head.nextElementSibling;
       while (el && !el.classList.contains('overlay-subhead')) {
-        el.classList.add('ov-sec-member');
-        members.push(el);
+        // The "Currently showing" line is status, not a control: it stays visible.
+        if (!el.classList.contains('active-layer')) {
+          el.classList.add('ov-sec-member');
+          members.push(el);
+        }
         el = el.nextElementSibling;
       }
       const s = { key: head.dataset.section, head, members, badge: head.querySelector('.ov-badge') };
@@ -8724,7 +8722,6 @@
       const toggle = () => {
         const willExpand = head.classList.contains('ov-collapsed');   // collapsed -> expand
         _setSectionExpanded(s, willExpand);
-        _writeSectionPrefs();
       };
       head.addEventListener('click', (e) => {
         if (e.target.closest('.info-i')) return;   // don't collapse when the ℹ tooltip is clicked
@@ -8738,32 +8735,20 @@
         }
       });
 
-      // Restore saved state; default to expanded when absent or unreadable.
-      const saved = prefs[s.key];
-      _setSectionExpanded(s, saved === undefined ? true : !!saved);
+      _setSectionExpanded(s, false);
     });
 
     // Keep the collapsed-section badges accurate as layers toggle on/off.
-    const group = heads[0].closest('.layer-group');
-    if (group) {
-      group.addEventListener('change', () => {
-        for (const s of _sections) _updateSectionBadge(s);
-      });
-    }
+    const sidebar = heads[0].closest('.sidebar');
+    if (sidebar) sidebar.addEventListener('change', _refreshSectionBadges);
   }
 
-  // Reveal (UI only — does not overwrite the saved preference) any collapsed
-  // subhead section OR layer group that now contains an active layer, e.g. after
-  // a deep link loads its layers.
+  // Reveal any collapsed subhead section OR layer group that now contains an
+  // active layer, e.g. after a deep link loads its layers.
   function expandSectionsForActiveLayers() {
     for (const s of _sections) {
       if (!s.head.classList.contains('ov-collapsed')) continue;
-      const hasActive = s.members.some((el) => {
-        if (!(el.classList && el.classList.contains('overlay-toggle'))) return false;
-        const inp = el.querySelector('input[type=checkbox]');
-        return inp && inp.checked;
-      });
-      if (hasActive) _setSectionExpanded(s, true);
+      if (_activeCount(s) > 0) _setSectionExpanded(s, true);
     }
     for (const g of _lgroups) {
       if (g.chev.getAttribute('aria-expanded') === 'false' && g.input && g.input.checked) {
@@ -8779,7 +8764,7 @@
   // visible and clickable while collapsed — only the children hide. The chevron
   // and the checkbox are separate targets, so they never trigger each other.
   // These groups nest inside the .overlay-subhead sections and share the same
-  // localStorage store and deep-link auto-expand.
+  // deep-link auto-expand.
   function _lgUpdateDot(g) {
     const collapsed = g.chev.getAttribute('aria-expanded') === 'false';
     g.dot.classList.toggle('on', collapsed && !!(g.input && g.input.checked));
@@ -8793,7 +8778,6 @@
   }
 
   function initLayerGroups() {
-    const prefs = _readSectionPrefs();
     // The overlays live in the .layer-group that holds .overlay-toggle rows (the
     // first .layer-group on the page is the choropleth radios — not this one).
     const firstToggle = document.querySelector('.layer-group .overlay-toggle');
@@ -8837,13 +8821,9 @@
         e.stopPropagation();
         const willExpand = chev.getAttribute('aria-expanded') === 'false';
         _lgSetExpanded(g, willExpand);
-        _writeSectionPrefs();
       });
 
-      // Layer groups default to COLLAPSED (subhead sections stay expanded, so
-      // layer names remain visible); a saved preference overrides the default.
-      const saved = prefs[g.key];
-      _lgSetExpanded(g, saved === undefined ? false : !!saved);
+      _lgSetExpanded(g, false);
     });
 
     // Keep the "layer on but collapsed" dots accurate as toggles change.

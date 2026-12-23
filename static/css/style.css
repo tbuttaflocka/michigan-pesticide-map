@@ -1136,6 +1136,8 @@ body.search-open .active-layer-badge { display: none; }
   text-transform: none;
 }
 .ov-hidden { display: none !important; }
+/* a group header that opens its own panel needs no divider above it */
+.panel > .overlay-subhead:first-child { margin-top: 0; border-top: 0; padding-top: 0; }
 
 /* Per-layer collapsible groups: a chevron button added to a layer toggle's row.
    The checkbox stays visible/clickable; only the children (.ov-lg-hidden) hide. */
@@ -2987,6 +2989,15 @@ body.search-open .active-layer-badge { display: none; }
   .top-list li { padding: 10px 6px; }
   .btn-ghost { min-height: 40px; }
 
+}
+
+/* 44px targets for every collapse control, on phones and on any touch screen */
+@media (max-width: 768px), (pointer: coarse) {
+  .overlay-subhead.ov-sec-head { min-height: 44px; touch-action: manipulation; }
+  .ov-lg-chev { width: 44px; height: 44px; touch-action: manipulation; }
+  .sidebar.left .collapsible > summary {
+    min-height: 44px; display: flex; align-items: center; touch-action: manipulation;
+  }
 }
 
 /* ============ Cross-layer chemical search ("Trace a chemical") ============ */
