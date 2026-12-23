@@ -42,7 +42,7 @@ SCHEDULING (Windows Task Scheduler)
 -----------------------------------
 See the "Keeping the data fresh" section of README.md. Recommended cadence:
   * Annual   (Jan): usgs_epest, nass_crop, wind
-  * Quarterly:      water_quality, superfund
+  * Quarterly:      water_quality, superfund, sdwis
 Example (monthly all-sources check; per-source guards skip anything unchanged):
 
     schtasks /create /tn "PesticideMap Refresh" /sc MONTHLY /d 1 /st 03:00 ^
@@ -301,6 +301,28 @@ SOURCES: list[Source] = [
         coverage=year_range("power_plant_emissions", "year"),
     ),
     Source(
+        id="sdwis",
+        label="EPA SDWIS — public water systems, violations & enforcement",
+        loaders=[dl.load_sdwis],
+        # parent -> child order (the swap deletes and refills in this order).
+        targets=["sdwis_water_systems", "sdwis_geographic_areas",
+                 "sdwis_violations", "sdwis_enforcement_actions",
+                 "sdwis_violation_enforcement", "sdwis_ref_codes"],
+        primary_target="sdwis_water_systems", primary_source_id="epa_sdwis",
+        # SDWIS itself is refreshed quarterly; checking more often re-downloads
+        # ~600k identical rows. Listed BEFORE echo so that a full run matches
+        # ECHO's PWSIDs against the systems loaded in the same run.
+        interval_months=3, min_abs=20000, floor_frac=0.8,
+        # Violation compliance-period years. Bounded at 1974 (the year the Safe
+        # Drinking Water Act passed) because the source carries at least one
+        # impossible date (a 1904 compliance period).
+        coverage=lambda conn: tuple(conn.execute(
+            "SELECT MIN(substr(compl_per_begin_date,1,4)), "
+            "       MAX(substr(compl_per_begin_date,1,4)) FROM sdwis_violations "
+            "WHERE compl_per_begin_date >= '1974'").fetchone() or (None, None)),
+        allow_skip=False,
+    ),
+    Source(
         id="echo",
         label="EPA ECHO — enforcement & compliance (CAA/CWA/RCRA/SDWA)",
         loaders=[dl.load_echo],
@@ -314,7 +336,9 @@ SOURCES: list[Source] = [
         coverage=mmddyyyy_year_range("echo_facilities", "date_last_inspection"),
         # Seed the join tables so the loader can ID-match ECHO's program-ID lists
         # to our TRI / Superfund / Part-111 landfill records at load time.
-        seed_extra=("tri_facility", "contamination_sites", "landfill_sites"),
+        # sdwis_water_systems is seeded for the exact SDWA_IDS -> pwsid match.
+        seed_extra=("tri_facility", "contamination_sites", "landfill_sites",
+                    "sdwis_water_systems"),
     ),
     Source(
         id="golf_courses",

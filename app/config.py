@@ -306,7 +306,30 @@ ECHO_COLUMNS = [
     "FAC_QTRS_WITH_NC", "FAC_3YR_COMPLIANCE_HISTORY",
     # program identifiers for cross-linking (space-delimited lists)
     "TRI_IDS", "SEMS_IDS", "RCRA_IDS", "NPDES_IDS",
+    # public-water-system IDs (PWSIDs) — the exact-ID link to sdwis_water_systems
+    "SDWA_IDS",
 ]
+
+# ---- EPA SDWIS — public water systems + violations (Envirofacts REST; NO key) ----
+# URL grammar: {base}/{TABLE}/{COLUMN}/{operator}/{value}/ROWS/{first}:{last}/JSON
+# and .../COUNT/JSON for the row count. SDWIS is refreshed QUARTERLY, and a
+# violation reaches it roughly 4-5 months after it occurs.
+#
+# "Michigan" is selected by PRIMACY AGENCY, never by WATER_SYSTEM.STATE_CODE:
+# STATE_CODE is the state of the administrative contact's MAILING ADDRESS (a
+# Michigan supply owned by a Tennessee company carries STATE_CODE=TN, and an
+# Indiana supply with a Michigan mailing address carries STATE_CODE=MI). Every
+# system Michigan regulates has a PWSID beginning "MI". Tribal systems are
+# regulated directly by EPA Region 5 (primacy agency "05", PWSIDs beginning "05",
+# shared with Wisconsin and Minnesota tribes); SDWIS publishes no located-in-state
+# field for them, so the mailing-address state is the only selector available —
+# it is the one ECHO itself uses, and it is recorded per row in
+# sdwis_water_systems.mi_basis so that weaker basis is never hidden.
+SDWIS_BASE = "https://data.epa.gov/efservice"
+SDWIS_STATE_PREFIX = "MI"            # PWSID prefix of Michigan-primacy systems
+SDWIS_TRIBAL_PRIMACY = "05"          # EPA Region 5 direct implementation
+SDWIS_TRIBAL_ADDRESS_STATE = "MI"
+SDWIS_PAGE_ROWS = 10000
 
 # ---- EGLE Oil, Gas & Minerals — well surface locations (ArcGIS) ----
 # EGLE Geologic Resources Management Division (GRMD) publishes the RBDMS well

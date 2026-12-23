@@ -479,6 +479,7 @@ or truncated download **fails the build** rather than shipping a broken app.
 | `tri` (EPA Toxics Release Inventory) | **Annual** (quarterly-safe) | TRI is published yearly (a year's data finalizes ~Oct of the following year). A quarterly run simply reuses the cached finalized years and picks up the newly-finalized year when it lands. |
 | `water_quality` (WQP samples) | **Quarterly** | New samples posted continuously |
 | `superfund` (EPA NPL) | **Quarterly** | Site statuses change through the year |
+| `sdwis` (EPA SDWIS public water systems, violations, enforcement) | **Quarterly** | SDWIS itself is updated quarterly, and a violation reaches it ~4-5 months after it occurs — treat compliance shown here as a lagging record, not current status. Runs before `echo` so ECHO's PWSIDs are matched against the same run's systems. |
 | `landfills` (EGLE Part 115 / Part 111) | **Quarterly** | Facility licensing/status changes through the year; EGLE refreshes the open-data layers periodically. |
 | `places` (Census TIGER gazetteer) | **Annual** | The gazetteer is republished yearly; the search index rarely needs updating. |
 

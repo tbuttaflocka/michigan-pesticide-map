@@ -631,7 +631,9 @@ CREATE INDEX IF NOT EXISTS ix_places_kind ON places(kind);
 -- never name matching): TRI_IDS->tri_facility.facility_id,
 -- SEMS_IDS->contamination_sites.epa_id, RCRA_IDS->landfill_sites.license_id
 -- (Part 111 TSDFs only; Part 115 solid-waste landfills carry no FRS/RCRA ID and
--- are intentionally left unjoined).
+-- are intentionally left unjoined), SDWA_IDS->sdwis_water_systems.pwsid. A
+-- facility with no SDWA_IDS has NO link to a water system — there is no name
+-- fallback.
 CREATE TABLE IF NOT EXISTS echo_facilities (
     registry_id              TEXT PRIMARY KEY,  -- REGISTRY_ID (FRS Registry ID)
     facility_name            TEXT,              -- FAC_NAME
@@ -675,10 +677,12 @@ CREATE TABLE IF NOT EXISTS echo_facilities (
     sems_ids                 TEXT,              -- SEMS_IDS
     rcra_ids                 TEXT,              -- RCRA_IDS
     npdes_ids                TEXT,              -- NPDES_IDS
+    sdwa_ids                 TEXT,              -- SDWA_IDS (PWSIDs)
     -- ID-join results: matched subset present in our data (NULL if none) --
     matched_tri_ids          TEXT,              -- ⊆ TRI_IDS in tri_facility.facility_id
     matched_sems_ids         TEXT,              -- ⊆ SEMS_IDS in contamination_sites.epa_id
     matched_rcra_ids         TEXT,              -- ⊆ RCRA_IDS in landfill_sites.license_id (part111)
+    matched_sdwa_ids         TEXT,              -- ⊆ SDWA_IDS in sdwis_water_systems.pwsid
     source                   TEXT DEFAULT 'EPA_ECHO'
 );
 CREATE INDEX IF NOT EXISTS ix_echo_county   ON echo_facilities(county_fips);
@@ -686,6 +690,126 @@ CREATE INDEX IF NOT EXISTS ix_echo_snc      ON echo_facilities(snc_flag);
 CREATE INDEX IF NOT EXISTS ix_echo_tri_m    ON echo_facilities(matched_tri_ids);
 CREATE INDEX IF NOT EXISTS ix_echo_sems_m   ON echo_facilities(matched_sems_ids);
 CREATE INDEX IF NOT EXISTS ix_echo_rcra_m   ON echo_facilities(matched_rcra_ids);
+
+-- ===== EPA SDWIS — public water systems, violations, enforcement =====
+-- Source: Envirofacts REST (https://data.epa.gov/efservice/), no key. SDWIS is
+-- refreshed QUARTERLY and a violation reaches it ~4-5 months after it occurs, so
+-- "no open violation" here means "none reported as of roughly two quarters ago".
+-- Codes are stored VERBATIM; sdwis_ref_codes holds EPA's own descriptions.
+--
+-- THE ONLY KEY IS pwsid (9 characters, always TEXT). Rules that follow from it:
+--   * violation_id and enforcement_id are unique only WITHIN a pwsid — the same
+--     violation_id value recurs under many systems. Every join between these
+--     tables must carry pwsid as well; joining on the bare id matches strangers.
+--   * Michigan is chosen by primacy agency (PWSID "MI…"), never by the mailing-
+--     address state. Tribal systems (PWSID "05…", EPA Region 5) are the one
+--     exception — see mi_basis.
+--   * Systems carry NO coordinates in SDWIS.
+--   * Michigan's state water-supply number (WSSN) is NOT stored or derived here.
+-- Inactive systems are kept (pws_activity_code) because violations, ECHO rows and
+-- EGLE sampling all still reference them.
+CREATE TABLE IF NOT EXISTS sdwis_water_systems (
+    pwsid                        TEXT PRIMARY KEY,
+    pws_name                     TEXT,
+    pws_type_code                TEXT,     -- CWS / NTNCWS / TNCWS
+    pws_activity_code            TEXT,     -- A active / I inactive / M merged / N changed to non-public / P potential
+    pws_deactivation_date        TEXT,     -- YYYY-MM-DD
+    population_served_count      INTEGER,
+    service_connections_count    INTEGER,
+    primary_source_code          TEXT,     -- GW / GWP / SW / SWP / GU / GUP (P = purchased)
+    gw_sw_code                   TEXT,     -- GW / SW rollup
+    owner_type_code              TEXT,     -- F federal / L local / M public-private / N Native American / P private / S state
+    is_wholesaler_ind            TEXT,     -- Y / N
+    is_school_or_daycare_ind     TEXT,     -- Y / N
+    source_water_protection_code TEXT,
+    primacy_agency_code          TEXT,     -- MI, or 05 for tribal
+    primacy_type                 TEXT,     -- State / Tribal
+    is_tribal                    INTEGER NOT NULL DEFAULT 0,
+    -- why this row counts as Michigan: 'state_primacy' (PWSID begins MI — firm) or
+    -- 'tribal_admin_address' (Region 5 tribal system whose administrative mailing
+    -- address is in Michigan — the only selector SDWIS offers, and a weak one)
+    mi_basis                     TEXT NOT NULL,
+    admin_state_code             TEXT,     -- mailing-address state; NOT the system's location
+    source                       TEXT DEFAULT 'EPA_SDWIS'
+);
+CREATE INDEX IF NOT EXISTS ix_sdwis_ws_type   ON sdwis_water_systems(pws_type_code);
+CREATE INDEX IF NOT EXISTS ix_sdwis_ws_active ON sdwis_water_systems(pws_activity_code);
+
+-- One row per system: the places SDWIS says it serves. DISPLAY TEXT ONLY — these
+-- are free-text fields a state typed in (a person's name sits in city_served for
+-- at least one Michigan system; county_served can list several counties). Never
+-- join city_served / county_served / zip_code_served to places, counties or
+-- anything else, and never geocode from them.
+CREATE TABLE IF NOT EXISTS sdwis_geographic_areas (
+    pwsid            TEXT PRIMARY KEY,
+    area_type_code   TEXT,
+    city_served      TEXT,
+    county_served    TEXT,
+    zip_code_served  TEXT,
+    state_served     TEXT,
+    tribal_code      TEXT,
+    ansi_entity_code TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sdwis_violations (
+    pwsid                    TEXT NOT NULL,
+    violation_id             TEXT NOT NULL,   -- unique only within pwsid
+    facility_id              TEXT,
+    violation_code           TEXT,
+    violation_category_code  TEXT,            -- MCL / MRDL / TT (health-based) / MR / MON / RPT / Other
+    is_health_based_ind      TEXT,            -- Y / N
+    contaminant_code         TEXT,
+    rule_code                TEXT,
+    rule_group_code          TEXT,
+    rule_family_code         TEXT,
+    compliance_status_code   TEXT,            -- O open / R returned to compliance / K known / I system inactive
+    is_major_viol_ind        TEXT,
+    severity_ind_cnt         INTEGER,
+    viol_measure             REAL,
+    unit_of_measure          TEXT,
+    state_mcl                REAL,
+    compl_per_begin_date     TEXT,            -- YYYY-MM-DD, as published (a few are implausible)
+    compl_per_end_date       TEXT,
+    rtc_date                 TEXT,            -- returned-to-compliance date
+    rtc_enforcement_id       TEXT,            -- -> sdwis_enforcement_actions (with pwsid)
+    latest_enforcement_id    TEXT,            -- -> sdwis_enforcement_actions (with pwsid)
+    public_notification_tier INTEGER,
+    originator_code          TEXT,            -- S state / R EPA region / H EPA headquarters
+    PRIMARY KEY (pwsid, violation_id)
+);
+CREATE INDEX IF NOT EXISTS ix_sdwis_viol_health ON sdwis_violations(is_health_based_ind);
+CREATE INDEX IF NOT EXISTS ix_sdwis_viol_contam ON sdwis_violations(contaminant_code);
+
+CREATE TABLE IF NOT EXISTS sdwis_enforcement_actions (
+    pwsid                        TEXT NOT NULL,
+    enforcement_id               TEXT NOT NULL,   -- unique only within pwsid
+    enforcement_date             TEXT,            -- YYYY-MM-DD
+    enforcement_action_type_code TEXT,
+    originator_code              TEXT,
+    enforcement_comment_text     TEXT,
+    PRIMARY KEY (pwsid, enforcement_id)
+);
+
+-- Which enforcement actions address which violations (many-to-many).
+-- Only links whose violation AND action are both present above are stored; the
+-- source also lists ~200k links to older records it does not publish. Likewise
+-- sdwis_violations.latest_enforcement_id / rtc_enforcement_id sometimes name an
+-- action that is absent from sdwis_enforcement_actions — always LEFT JOIN.
+CREATE TABLE IF NOT EXISTS sdwis_violation_enforcement (
+    pwsid          TEXT NOT NULL,
+    violation_id   TEXT NOT NULL,
+    enforcement_id TEXT NOT NULL,
+    PRIMARY KEY (pwsid, violation_id, enforcement_id)
+) WITHOUT ROWID;
+
+-- EPA's reference descriptions for the coded columns above (REF_CODE_VALUE).
+-- Incomplete at the source: some codes in live use have no description.
+CREATE TABLE IF NOT EXISTS sdwis_ref_codes (
+    value_type        TEXT NOT NULL,   -- e.g. CONTAMINANT_CODE, VIOLATION_CODE
+    value_code        TEXT NOT NULL,
+    value_description TEXT,
+    PRIMARY KEY (value_type, value_code)
+);
 
 -- ===== EGLE oil, gas & mineral wells (GrmdOpenData ArcGIS, layer 10) =====
 -- Surface (wellhead) locations for ALL Michigan oil/gas/mineral wells (~92,577),

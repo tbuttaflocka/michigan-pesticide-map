@@ -63,6 +63,11 @@ from .config import (
     ECHO_GET_DOWNLOAD_URL,
     ECHO_STATE,
     ECHO_COLUMNS,
+    SDWIS_BASE,
+    SDWIS_STATE_PREFIX,
+    SDWIS_TRIBAL_PRIMACY,
+    SDWIS_TRIBAL_ADDRESS_STATE,
+    SDWIS_PAGE_ROWS,
     EGLE_OIL_GAS_WELLS_LAYER,
     FRACFOCUS_BULK_URL,
     FRACFOCUS_CACHE_DIR,
@@ -1055,13 +1060,6 @@ def load_water_quality(conn: sqlite3.Connection, *,
         "skipped", 0,
         "Per-well water-quality results aren't bulk-downloadable; linked for reference.",
     )
-    record_source(
-        conn, "epa_sdwis",
-        "EPA Safe Drinking Water Information System (SDWIS)",
-        "https://data.epa.gov/efservice/",
-        "skipped", 0,
-        "MCL-violation data accessible through SDWIS; integration not bundled.",
-    )
     conn.commit()
     return total_sites, total_results
 
@@ -1913,6 +1911,9 @@ def load_echo(conn: sqlite3.Connection) -> int:
     rcra_set = {r[0] for r in conn.execute(
         "SELECT license_id FROM landfill_sites "
         "WHERE program='part111' AND license_id IS NOT NULL AND license_id != ''")}
+    # PWSIDs are compared as exact 9-character strings. A facility with no
+    # SDWA_IDS simply has no water-system link; names are never consulted.
+    pws_set = {r[0] for r in conn.execute("SELECT pwsid FROM sdwis_water_systems")}
 
     norm_county, fips_by_county = _echo_county_fips(conn)
 
@@ -1927,7 +1928,7 @@ def load_echo(conn: sqlite3.Connection) -> int:
 
     cur = conn.cursor()
     cur.execute("DELETE FROM echo_facilities")
-    rows = tri_j = sems_j = rcra_j = 0
+    rows = tri_j = sems_j = rcra_j = sdwa_j = 0
     for row in reader:
         reg = g(row, "REGISTRY_ID")
         if not reg:
@@ -1937,6 +1938,9 @@ def load_echo(conn: sqlite3.Connection) -> int:
         m_tri = matched(tri_ids, tri_set)
         m_sems = matched(sems_ids, sems_set)
         m_rcra = matched(rcra_ids, rcra_set)
+        sdwa_ids = g(row, "SDWA_IDS")
+        m_sdwa = matched(sdwa_ids, pws_set)
+        sdwa_j += 1 if m_sdwa else 0
         tri_j += 1 if m_tri else 0
         sems_j += 1 if m_sems else 0
         rcra_j += 1 if m_rcra else 0
@@ -1954,9 +1958,10 @@ def load_echo(conn: sqlite3.Connection) -> int:
                  formal_action_count, caa_formal_action_count, cwa_formal_action_count,
                  rcra_formal_action_count, sdwa_formal_action_count,
                  qtrs_with_nc, compliance_history_3yr,
-                 tri_ids, sems_ids, rcra_ids, npdes_ids,
-                 matched_tri_ids, matched_sems_ids, matched_rcra_ids, source)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 tri_ids, sems_ids, rcra_ids, npdes_ids, sdwa_ids,
+                 matched_tri_ids, matched_sems_ids, matched_rcra_ids,
+                 matched_sdwa_ids, source)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (reg, g(row, "FAC_NAME"), g(row, "FAC_STREET"), g(row, "FAC_CITY"),
              g(row, "FAC_STATE"), g(row, "FAC_ZIP"), county,
              fips_by_county.get(norm_county(county)),
@@ -1978,8 +1983,8 @@ def load_echo(conn: sqlite3.Connection) -> int:
              _echo_int(g(row, "SDWA_FORMAL_ACTION_COUNT")),
              _echo_int(g(row, "FAC_QTRS_WITH_NC")),
              g(row, "FAC_3YR_COMPLIANCE_HISTORY"),
-             tri_ids, sems_ids, rcra_ids, g(row, "NPDES_IDS"),
-             m_tri, m_sems, m_rcra, "EPA_ECHO"),
+             tri_ids, sems_ids, rcra_ids, g(row, "NPDES_IDS"), sdwa_ids,
+             m_tri, m_sems, m_rcra, m_sdwa, "EPA_ECHO"),
         )
         rows += 1
     conn.commit()
@@ -1988,7 +1993,8 @@ def load_echo(conn: sqlite3.Connection) -> int:
         log(f"  WARNING: parsed {rows:,} rows but get_facilities reported "
             f"{expected:,} — possible truncated download", level="warn")
     log(f"  ECHO: {rows:,} MI facilities "
-        f"({tri_j} TRI, {sems_j} Superfund, {rcra_j} Part-111 ID matches)",
+        f"({tri_j} TRI, {sems_j} Superfund, {rcra_j} Part-111, "
+        f"{sdwa_j} SDWIS water-system ID matches)",
         level="ok" if rows else "warn")
     record_source(
         conn, "epa_echo",
@@ -2003,6 +2009,221 @@ def load_echo(conn: sqlite3.Connection) -> int:
         f"quality prior to Nov 2000 is 'unknown' per EPA.",
     )
     return rows
+
+
+# ---------- EPA SDWIS — public water systems, violations, enforcement ----------
+#
+# Envirofacts REST, no key. Everything is keyed on the 9-character PWSID, held as
+# TEXT end to end. violation_id / enforcement_id are unique only within a PWSID.
+# See the SDWIS block in config.py for why Michigan is selected by primacy agency
+# and not by STATE_CODE.
+
+SDWIS_TITLE = "EPA Safe Drinking Water Information System (SDWIS)"
+SDWIS_URL = "https://data.epa.gov/efservice/"
+
+
+def _sdwis_get(path: str, *, attempts: int = 4):
+    last = None
+    for i in range(attempts):
+        try:
+            return json.loads(http_get(f"{SDWIS_BASE}/{path}", timeout=300))
+        except Exception as e:                        # noqa: BLE001
+            last = e
+            time.sleep(5 * (i + 1))
+    raise RuntimeError(f"SDWIS {path}: {last}")
+
+
+def _sdwis_fetch(table: str, column: str, op: str, value: str,
+                 key: tuple[str, ...]) -> list[dict]:
+    """Page a whole filtered SDWIS table and prove the result is complete.
+
+    Envirofacts pages by row offset with no stable ordering guarantee, so the
+    pull is checked two ways before it is trusted: the row total must equal the
+    service's own COUNT for the same filter, and `key` must be unique across the
+    rows (a page boundary that shifted mid-pull shows up as a duplicate key and
+    a missing row). Either failure raises, which leaves the live data in place.
+    """
+    flt = f"{table}/{column}/{op}/{value}"
+    body = _sdwis_get(f"{flt}/COUNT/JSON")
+    if not (isinstance(body, list) and body and "TOTALQUERYRESULTS" in body[0]):
+        raise RuntimeError(f"SDWIS {flt}: unexpected COUNT response {str(body)[:200]}")
+    expected = int(body[0]["TOTALQUERYRESULTS"])
+    rows: list[dict] = []
+    start = 0
+    while start < expected:
+        page = _sdwis_get(f"{flt}/ROWS/{start}:{start + SDWIS_PAGE_ROWS - 1}/JSON")
+        if not isinstance(page, list):
+            raise RuntimeError(f"SDWIS {flt}: {str(page)[:200]}")
+        if not page:
+            break
+        rows.extend(page)
+        start += SDWIS_PAGE_ROWS
+    if len(rows) != expected:
+        raise RuntimeError(f"SDWIS {flt}: got {len(rows):,} rows, COUNT says {expected:,}")
+    if len({tuple(r.get(k) for k in key) for r in rows}) != len(rows):
+        raise RuntimeError(f"SDWIS {flt}: duplicate {key} — paging was not stable")
+    log(f"  SDWIS {flt}: {len(rows):,} rows")
+    return rows
+
+
+def _sdwis_date(v) -> str | None:
+    """'2019-02-15 00:00:00' -> '2019-02-15'. Kept as published, even when odd."""
+    return str(v)[:10] if v else None
+
+
+def _sdwis_pwsid(v) -> str:
+    """PWSIDs are identifiers, not numbers: require the exact 9-character text
+    form rather than coercing anything (an int would have lost a leading zero)."""
+    if not isinstance(v, str) or len(v) != 9:
+        raise RuntimeError(f"SDWIS returned a malformed PWSID: {v!r}")
+    return v
+
+
+def load_sdwis(conn: sqlite3.Connection) -> int:
+    """Load Michigan public water systems, their served-area display text,
+    violations, enforcement actions and EPA's code descriptions from SDWIS."""
+    log("Loading EPA SDWIS public water systems + violations (Envirofacts REST)...")
+    mi, tribal_p = SDWIS_STATE_PREFIX, SDWIS_TRIBAL_PRIMACY
+
+    systems = _sdwis_fetch("WATER_SYSTEM", "PWSID", "BEGINNING", mi, ("pwsid",))
+    for r in systems:
+        r["_basis"] = "state_primacy"
+    # Region 5 tribal systems span MI/WI/MN; keep those administered from Michigan.
+    tribal = [r for r in _sdwis_fetch("WATER_SYSTEM", "PRIMACY_AGENCY_CODE", "=",
+                                      tribal_p, ("pwsid",))
+              if r.get("state_code") == SDWIS_TRIBAL_ADDRESS_STATE]
+    for r in tribal:
+        r["_basis"] = "tribal_admin_address"
+    systems += tribal
+    keep = {_sdwis_pwsid(r["pwsid"]) for r in systems}
+    if len(keep) != len(systems):
+        raise RuntimeError("SDWIS: a PWSID appears in both the state and tribal pulls")
+
+    def both(table, key):
+        """A child table for the Michigan systems: all MI-prefixed rows plus the
+        Region 5 rows that belong to a selected tribal system."""
+        rows = _sdwis_fetch(table, "PWSID", "BEGINNING", mi, key)
+        rows += [r for r in _sdwis_fetch(table, "PWSID", "BEGINNING", tribal_p, key)
+                 if r["pwsid"] in keep]
+        orphans = {r["pwsid"] for r in rows} - keep
+        if orphans:
+            log(f"  SDWIS {table}: dropping rows for {len(orphans)} PWSID(s) with no "
+                f"WATER_SYSTEM record (e.g. {sorted(orphans)[:3]})", level="warn")
+            rows = [r for r in rows if r["pwsid"] in keep]
+        return rows
+
+    areas = both("GEOGRAPHIC_AREA", ("pwsid",))
+    viols = both("VIOLATION", ("pwsid", "violation_id"))
+    enfs = both("ENFORCEMENT_ACTION", ("pwsid", "enforcement_id"))
+    links = both("VIOLATION_ENF_ASSOC", ("pwsid", "violation_id", "enforcement_id"))
+    refs = _sdwis_get("REF_CODE_VALUE/ROWS/0:19999/JSON")
+    if not isinstance(refs, list) or len(refs) < 500:
+        raise RuntimeError("SDWIS REF_CODE_VALUE: unexpected response")
+    quarters = sorted({r["submissionyearquarter"] for r in links
+                       if r.get("submissionyearquarter")})
+    # VIOLATION_ENF_ASSOC reaches further back than the two tables it links:
+    # most of its rows name a violation or an action that Envirofacts does not
+    # publish at all. A link with a missing end can never be shown, so keep only
+    # links whose violation AND action were both loaded (matched with the PWSID).
+    viol_keys = {(r["pwsid"], str(r["violation_id"])) for r in viols}
+    enf_keys = {(r["pwsid"], str(r["enforcement_id"])) for r in enfs}
+    links_published = len(links)
+    links = [r for r in links
+             if (r["pwsid"], str(r["violation_id"])) in viol_keys
+             and (r["pwsid"], str(r["enforcement_id"])) in enf_keys]
+    log(f"  SDWIS: kept {len(links):,} of {links_published:,} violation-enforcement "
+        f"links (the rest reference records SDWIS does not publish)")
+
+    cur = conn.cursor()
+    for t in ("sdwis_violation_enforcement", "sdwis_enforcement_actions",
+              "sdwis_violations", "sdwis_geographic_areas", "sdwis_water_systems",
+              "sdwis_ref_codes"):
+        cur.execute(f"DELETE FROM {t}")
+    cur.executemany(
+        """INSERT INTO sdwis_water_systems(
+             pwsid, pws_name, pws_type_code, pws_activity_code, pws_deactivation_date,
+             population_served_count, service_connections_count, primary_source_code,
+             gw_sw_code, owner_type_code, is_wholesaler_ind, is_school_or_daycare_ind,
+             source_water_protection_code, primacy_agency_code, primacy_type,
+             is_tribal, mi_basis, admin_state_code)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        [(r["pwsid"], r.get("pws_name"), r.get("pws_type_code"),
+          r.get("pws_activity_code"), _sdwis_date(r.get("pws_deactivation_date")),
+          r.get("population_served_count"), r.get("service_connections_count"),
+          r.get("primary_source_code"), r.get("gw_sw_code"), r.get("owner_type_code"),
+          r.get("is_wholesaler_ind"), r.get("is_school_or_daycare_ind"),
+          r.get("source_water_protection_code"), r.get("primacy_agency_code"),
+          r.get("primacy_type"), 1 if r["_basis"] != "state_primacy" else 0,
+          r["_basis"], r.get("state_code")) for r in systems])
+    cur.executemany(
+        "INSERT INTO sdwis_geographic_areas(pwsid, area_type_code, city_served, "
+        "county_served, zip_code_served, state_served, tribal_code, ansi_entity_code) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        [(r["pwsid"], r.get("area_type_code"), r.get("city_served"),
+          r.get("county_served"), r.get("zip_code_served"), r.get("state_served"),
+          r.get("tribal_code"), r.get("ansi_entity_code")) for r in areas])
+    cur.executemany(
+        """INSERT INTO sdwis_violations(
+             pwsid, violation_id, facility_id, violation_code, violation_category_code,
+             is_health_based_ind, contaminant_code, rule_code, rule_group_code,
+             rule_family_code, compliance_status_code, is_major_viol_ind,
+             severity_ind_cnt, viol_measure, unit_of_measure, state_mcl,
+             compl_per_begin_date, compl_per_end_date, rtc_date, rtc_enforcement_id,
+             latest_enforcement_id, public_notification_tier, originator_code)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        [(r["pwsid"], str(r["violation_id"]), r.get("facility_id"),
+          r.get("violation_code"), r.get("violation_category_code"),
+          r.get("is_health_based_ind"), r.get("contaminant_code"), r.get("rule_code"),
+          r.get("rule_group_code"), r.get("rule_family_code"),
+          r.get("compliance_status_code"), r.get("is_major_viol_ind"),
+          r.get("severity_ind_cnt"), r.get("viol_measure"), r.get("unit_of_measure"),
+          r.get("state_mcl"), _sdwis_date(r.get("compl_per_begin_date")),
+          _sdwis_date(r.get("compl_per_end_date")), _sdwis_date(r.get("rtc_date")),
+          r.get("rtc_enforcement_id"), r.get("latest_enforcement_id"),
+          r.get("public_notification_tier"), r.get("originator_code")) for r in viols])
+    cur.executemany(
+        "INSERT INTO sdwis_enforcement_actions(pwsid, enforcement_id, enforcement_date, "
+        "enforcement_action_type_code, originator_code, enforcement_comment_text) "
+        "VALUES (?,?,?,?,?,?)",
+        [(r["pwsid"], str(r["enforcement_id"]), _sdwis_date(r.get("enforcement_date")),
+          r.get("enforcement_action_type_code"), r.get("originator_code"),
+          r.get("enforcement_comment_text")) for r in enfs])
+    cur.executemany(
+        "INSERT INTO sdwis_violation_enforcement(pwsid, violation_id, enforcement_id) "
+        "VALUES (?,?,?)",
+        [(r["pwsid"], str(r["violation_id"]), str(r["enforcement_id"])) for r in links])
+    cur.executemany(
+        "INSERT OR REPLACE INTO sdwis_ref_codes(value_type, value_code, "
+        "value_description) VALUES (?,?,?)",
+        [(r.get("value_type"), r.get("value_code"), r.get("value_description"))
+         for r in refs if r.get("value_type") and r.get("value_code") is not None])
+    conn.commit()
+
+    active = sum(1 for r in systems if r.get("pws_activity_code") == "A")
+    n_trib = len(tribal)
+    asof = f"SDWIS submission quarter {quarters[-1]}" if quarters else \
+        "SDWIS submission quarter not reported"
+    log(f"  SDWIS: {len(systems):,} systems ({active:,} active, {n_trib} tribal), "
+        f"{len(viols):,} violations, {len(enfs):,} enforcement actions, "
+        f"{len(links):,} violation-enforcement links — {asof}", level="ok")
+    record_source(
+        conn, "epa_sdwis", SDWIS_TITLE, SDWIS_URL, "ok", len(systems),
+        f"{len(systems):,} Michigan public water systems ({active:,} active; "
+        f"{n_trib} tribal systems regulated by EPA Region 5), {len(viols):,} "
+        f"violations and {len(enfs):,} enforcement actions via the Envirofacts "
+        f"REST API ({asof}). READ THIS AS A LAGGING RECORD: SDWIS is updated "
+        f"quarterly and a violation typically appears 4-5 months after it "
+        f"occurs, so a system showing no open violation may still have a recent "
+        f"one that has not been reported yet. Violations are as reported by the "
+        f"state and are not adjudicated findings; most are monitoring/reporting "
+        f"lapses rather than contaminant exceedances (see the health-based "
+        f"flag). Enforcement history is partial: EPA publishes links to "
+        f"{links_published - len(links):,} older violation/action pairs whose "
+        f"records it does not serve, so those are not shown. Systems are identified by federal PWSID; SDWIS holds no "
+        f"coordinates for them, and the cities/counties served are free text "
+        f"shown as-is.",
+    )
+    return len(systems)
 
 
 # ---------- EGLE oil & gas wells + FracFocus disclosures ----------
@@ -4627,6 +4848,15 @@ def _migrate(conn: sqlite3.Connection) -> None:
                     "narrative_refs TEXT", "narrative_source TEXT"):
             conn.execute(f"ALTER TABLE pfas_features ADD COLUMN {col}")
         conn.commit()
+
+    # echo_facilities: PWSID list + its exact match to sdwis_water_systems (rows
+    # are rebuilt each run, so a non-destructive ALTER is enough).
+    ecols = {r[1] for r in conn.execute("PRAGMA table_info(echo_facilities)")}
+    for col in ("sdwa_ids", "matched_sdwa_ids"):
+        if ecols and col not in ecols:
+            log(f"schema migration: adding echo_facilities.{col}", level="warn")
+            conn.execute(f"ALTER TABLE echo_facilities ADD COLUMN {col} TEXT")
+    conn.commit()
 
     # data_sources: add provenance/freshness columns used by refresh_data.py.
     dcols = {r[1] for r in conn.execute("PRAGMA table_info(data_sources)")}
