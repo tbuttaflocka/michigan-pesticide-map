@@ -3073,7 +3073,9 @@ body.search-open .active-layer-badge { display: none; }
 .cws-popup .cws-hb { font-size: 13px; }
 .cws-popup .cws-hb b { font-size: 15px; }
 .cws-popup ul { margin: 4px 0 4px; padding-left: 16px; }
-.cws-popup li { margin: 4px 0; }
+.cws-popup li { margin: 7px 0; }
+.cws-popup .cws-plain { display: block; margin: 2px 0; }
+.cws-popup .cws-level { display: block; margin: 2px 0; padding: 3px 7px; border-left: 3px solid #e3a008; background: rgba(227,160,8,.08); }
 .cws-popup .cws-sub { color: var(--muted); font-size: 11px; display: block; }
 .cws-popup .cws-nodesc { color: var(--muted); font-style: italic; }
 .cws-popup .cws-st-open { color: #ff8078; font-weight: 700; }

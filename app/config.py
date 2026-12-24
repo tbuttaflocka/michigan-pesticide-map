@@ -331,6 +331,15 @@ SDWIS_TRIBAL_PRIMACY = "05"          # EPA Region 5 direct implementation
 SDWIS_TRIBAL_ADDRESS_STATE = "MI"
 SDWIS_PAGE_ROWS = 10000
 
+# EPA's reference-code table from ECHO's SDWA bulk download. Envirofacts'
+# REF_CODE_VALUE is incomplete (it has no description for violation code 3A, the
+# Revised Total Coliform Rule codes, or the Lead and Copper Rule Revisions); this
+# one describes every code in live use. The zip is ~560 MB, so only this one
+# member is read, with HTTP range requests (about 1 MB transferred).
+SDWA_REF_ZIP_URL = "https://echo.epa.gov/files/echodownloads/SDWA_latest_downloads.zip"
+SDWA_REF_MEMBER = "SDWA_REF_CODE_VALUES.csv"
+SDWA_REF_SUMMARY_URL = "https://echo.epa.gov/tools/data-downloads/sdwa-download-summary"
+
 # EPA Community Water System Service Area Boundaries (ArcGIS feature service,
 # keyless). Layer 0 = one polygon per community water system, national.
 SAB_LAYER = ("https://services.arcgis.com/cJ9YHowT8TU7DUyn/arcgis/rest/services/"

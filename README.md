@@ -481,6 +481,7 @@ or truncated download **fails the build** rather than shipping a broken app.
 | `superfund` (EPA NPL) | **Quarterly** | Site statuses change through the year |
 | `sab` (EPA community water system service area boundaries) | **Twice a year** | EPA publishes no update schedule; the stored `source_edit_date` says which snapshot is loaded. About 95% of Michigan's polygons are modeled estimates, not utility-drawn. Needs `pip install shapely`. Runs after `sdwis`. |
 | `sdwis` (EPA SDWIS public water systems, violations, enforcement) | **Quarterly** | SDWIS itself is updated quarterly, and a violation reaches it ~4-5 months after it occurs — treat compliance shown here as a lagging record, not current status. Runs before `echo` so ECHO's PWSIDs are matched against the same run's systems. |
+| `sdwa_ref` (EPA's drinking-water code descriptions, from the ECHO SDWA download) | **Quarterly** | Names the violation, contaminant and rule codes in `sdwis`. Reads one small file out of EPA's ~560 MB zip with range requests. |
 | `landfills` (EGLE Part 115 / Part 111) | **Quarterly** | Facility licensing/status changes through the year; EGLE refreshes the open-data layers periodically. |
 | `places` (Census TIGER gazetteer) | **Annual** | The gazetteer is republished yearly; the search index rarely needs updating. |
 

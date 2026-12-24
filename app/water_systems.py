@@ -31,6 +31,8 @@ import re
 import sqlite3
 from collections import defaultdict
 
+from . import sdwis_plain
+
 from .config import GEOJSON_PATH
 
 # Reasons a coordinate is rejected, in the order they are reported.
@@ -340,12 +342,24 @@ def _boundary(cur, pwsid: str):
 
 
 def _ref(cur) -> dict:
+    """EPA's code descriptions. Two EPA tables are read: Envirofacts' first, then
+    ECHO's on top, because ECHO's is complete and spells names out. A code is
+    'undescribed' only when neither has it."""
+    types = ("('VIOLATION_CODE','CONTAMINANT_CODE','VIOLATION_CATEGORY_CODE','RULE_CODE',"
+             "'DRINKING_WATER_RULE_CODE','COMPLIANCE_STATUS_CODE','PRIMARY_SOURCE_CODE','OWNER_TYPE_CODE')")
     out = defaultdict(dict)
-    for t, c, d in cur.execute(
-            "SELECT value_type, value_code, value_description FROM sdwis_ref_codes WHERE value_type IN "
-            "('VIOLATION_CODE','CONTAMINANT_CODE','VIOLATION_CATEGORY_CODE','RULE_CODE',"
-            "'DRINKING_WATER_RULE_CODE','COMPLIANCE_STATUS_CODE','PRIMARY_SOURCE_CODE','OWNER_TYPE_CODE')"):
-        out[t][c] = (d or "").strip()
+    tables = ["sdwis_ref_codes"]
+    if _table_exists(cur, "sdwa_ref_codes_echo"):
+        tables.append("sdwa_ref_codes_echo")
+    for i, table in enumerate(tables):
+        for t, c, d in cur.execute(
+                f"SELECT value_type, value_code, value_description FROM {table} WHERE value_type IN {types}"):
+            d = (d or "").strip()
+            # ECHO's rule names replace Envirofacts' abbreviations (SWTR, LCR);
+            # the two-step abbreviation lookup below is then not needed.
+            if d and not (i == 1 and t in ("COMPLIANCE_STATUS_CODE", "PRIMARY_SOURCE_CODE", "OWNER_TYPE_CODE")
+                          and c in out[t]):
+                out[t][c] = d
     return out
 
 
@@ -383,7 +397,8 @@ def detail(conn: sqlite3.Connection, pwsid: str):
     first_date = last_date = None
     for v in cur.execute(
             "SELECT violation_code, violation_category_code, is_health_based_ind, contaminant_code, "
-            "rule_code, compliance_status_code, compl_per_begin_date, rtc_date "
+            "rule_code, compliance_status_code, compl_per_begin_date, rtc_date, "
+            "viol_measure, unit_of_measure, state_mcl "
             "FROM sdwis_violations WHERE pwsid=?", (pwsid,)):
         d = v["compl_per_begin_date"]
         if d and d >= "1974":
@@ -400,7 +415,13 @@ def detail(conn: sqlite3.Connection, pwsid: str):
         g = groups.get(key)
         if g is None:
             rule = ref["RULE_CODE"].get(v["rule_code"] or "")
+            is_limit = v["violation_category_code"] in sdwis_plain.LIMIT_CATEGORIES
             g = groups[key] = {
+                # What went wrong in plain words, from EPA's documentation, or
+                # None when no sourced explanation exists for these codes.
+                "plain": sdwis_plain.explain(v["violation_code"], v["contaminant_code"],
+                                             v["rule_code"], v["violation_category_code"]),
+                "is_limit": is_limit, "_levels": [],
                 "contaminant": _coded(ref, "CONTAMINANT_CODE", v["contaminant_code"]),
                 "violation": _coded(ref, "VIOLATION_CODE", v["violation_code"]),
                 "category": _coded(ref, "VIOLATION_CATEGORY_CODE", v["violation_category_code"]),
@@ -410,6 +431,8 @@ def detail(conn: sqlite3.Connection, pwsid: str):
                 "last_resolved": None, "unresolved_status": [],
             }
         g["n"] += 1
+        if g["is_limit"]:
+            g["_levels"].append((v["viol_measure"], v["unit_of_measure"], v["state_mcl"]))
         if d and d >= "1974":
             g["first"] = d if g["first"] is None or d < g["first"] else g["first"]
             g["last"] = d if g["last"] is None or d > g["last"] else g["last"]
@@ -421,6 +444,9 @@ def detail(conn: sqlite3.Connection, pwsid: str):
         elif v["rtc_date"] and (g["last_resolved"] is None or v["rtc_date"] > g["last_resolved"]):
             g["last_resolved"] = v["rtc_date"]
 
+    for g in groups.values():
+        # Measured level and limit, only where EPA's record carries them.
+        g["level"] = sdwis_plain.level(g.pop("_levels")) if g["is_limit"] else None
     # Unresolved first, then most recent.
     health = sorted(groups.values(), key=lambda g: g["last"] or "", reverse=True)
     health.sort(key=lambda g: g["unresolved"] == 0)
@@ -444,6 +470,7 @@ def detail(conn: sqlite3.Connection, pwsid: str):
             "total": hb + other, "health": hb, "health_unresolved": hb_open, "other": other,
             "first": first_date, "last": last_date,
             "health_groups": health,
-            "other_top": [{"violation": _coded(ref, "VIOLATION_CODE", c), "n": n} for c, n in top_paper],
+            "other_top": [{"violation": _coded(ref, "VIOLATION_CODE", c), "n": n,
+                           "plain": sdwis_plain.violation_plain(c)} for c, n in top_paper],
         },
     }

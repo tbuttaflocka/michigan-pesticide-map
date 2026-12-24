@@ -6365,6 +6365,43 @@
       ? esc(c.described)
       : `${noun} code ${esc(c.code)} <span class="cws-nodesc">(EPA publishes no description for this code)</span>`;
   }
+  // One-line name for a kind of violation: "Arsenic above the legal limit", or
+  // the first sentence of the explanation for a failed treatment step.
+  function _cwsShort(g) {
+    const p = g.plain;
+    return p.headline || p.short || '';
+  }
+  // Measured level and limit, only as far as EPA's record carries them.
+  function _cwsLevel(lv) {
+    if (!lv || !lv.highest) {
+      return "EPA's record gives no measured level for " + (lv && lv.n === 1 ? 'this violation' : 'these violations') + '.';
+    }
+    const part = lv.n_with_level < lv.n ? ` EPA recorded a level for ${lv.n_with_level} of the ${lv.n}.` : '';
+    return `${lv.n_with_level > 1 ? 'Highest level' : 'Level'} EPA recorded: <b>${esc(lv.highest)}</b>.`
+      + (lv.limit ? ` The limit is <b>${esc(lv.limit)}</b>.` : " EPA's record does not give the limit it was compared with.") + part;
+  }
+  // Glossary links for terms inside an explanation (first use of each), through
+  // the same gating as everywhere else: an undefined term stays plain text.
+  const CWS_GLOSS_TERMS = [
+    ['coliform bacteria', 'coliform bacteria'], ['Coliform bacteria', 'coliform bacteria'],
+    ['E. coli', 'E. coli'], ['turbidity', 'turbidity'], ['Cryptosporidium', 'Cryptosporidium'],
+    ['disinfection byproducts', 'disinfection byproducts'], ['byproducts', 'disinfection byproducts'],
+    ['inventory of service line materials', 'lead service line inventory'],
+    ['Consumer Confidence Report', 'Consumer Confidence Report'],
+    ['treatment technique', 'treatment technique'], ['legal limit', 'MCL'],
+  ];
+  function _cwsGloss(text) {
+    let out = esc(text);
+    const used = new Set();
+    for (const [label, term] of CWS_GLOSS_TERMS) {
+      if (used.has(term) || !glossDefined(term)) continue;
+      const at = out.indexOf(esc(label));
+      if (at < 0 || out.lastIndexOf('<span', at) > out.lastIndexOf('</span>', at)) continue;
+      out = out.slice(0, at) + glossSpan(label, term) + out.slice(at + esc(label).length);
+      used.add(term);
+    }
+    return out;
+  }
   function _cwsTitle(s) {
     return String(s || '').toLowerCase().replace(/(^|[\s\-/(])([a-z])/g, (m, a, b) => a + b.toUpperCase());
   }
@@ -6398,9 +6435,26 @@
         ? (g.category.code === 'MCL' ? glossSpan(g.category.described || 'MCL', 'MCL')
           : g.category.code === 'TT' ? glossSpan(g.category.described || 'TT', 'treatment technique')
           : esc(g.category.described || g.category.code)) : '';
-      return `<li><b>${_cwsCoded(g.contaminant, 'contaminant')}</b>: ${_cwsCoded(g.violation, 'violation')}`
-        + `<span class="cws-sub">${pl(g.n, 'violation', 'violations')}${when ? ` · ${when}` : ''} · ${state_}</span>`
-        + `<span class="cws-sub">${cat}${g.rule ? ` · EPA rule: ${esc(g.rule)}` : ''}</span></li>`;
+      const counts = `<span class="cws-sub">${pl(g.n, 'violation', 'violations')}${when ? ` · ${when}` : ''} · ${state_}</span>`;
+      const p = g.plain;
+      if (!p) {
+        // No sourced explanation for these codes: EPA's own labels, nothing added.
+        return `<li><b>${_cwsCoded(g.contaminant, 'contaminant')}</b>: ${_cwsCoded(g.violation, 'violation')}`
+          + '<span class="cws-sub cws-nodesc">No plain-language explanation from EPA is on file here for this code.</span>'
+          + counts + `<span class="cws-sub">${cat}${g.rule ? ` · EPA rule: ${esc(g.rule)}` : ''}</span></li>`;
+      }
+      // Plain words first; EPA's label and code once, small, underneath.
+      const label = [g.violation && (g.violation.described || `code ${g.violation.code}`),
+        g.is_limit && g.contaminant ? g.contaminant.described : null].filter(Boolean).map(esc).join(' · ');
+      const src = (p.sources || []).filter((x) => /^https:\/\//.test(x.url))
+        .map((x) => `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.label)}</a>`).join('; ');
+      return `<li><b>${esc(_cwsShort(g))}</b>`
+        + `<span class="cws-plain">${_cwsGloss(p.text)}</span>`
+        + (g.is_limit ? `<span class="cws-level">${_cwsLevel(g.level)}</span>` : '')
+        + counts
+        + `<span class="cws-sub">${cat}${p.rule ? ` under ${esc(p.rule)}` : ''} · EPA's label: ${label}`
+        + `${g.violation ? ` (code ${esc(g.violation.code)})` : ''}</span>`
+        + (src ? `<span class="cws-sub">Explanation from ${src}</span>` : '') + '</li>';
     };
     const groups = v.health_groups || [];
     const openGroups = groups.filter((g) => g.unresolved);
@@ -6408,7 +6462,7 @@
     let vio = '';
     if (v.health_unresolved) {
       vio += `<div class="cws-open"><b>⚠ ${pl(v.health_unresolved, 'health-based violation is', 'health-based violations are')} not yet resolved</b>`
-        + `<br>${openGroups.map((g) => `${_cwsCoded(g.contaminant, 'contaminant')}, since ${_cwsMonth(g.first)}`).join('<br>')}</div>`;
+        + `<br>${openGroups.map((g) => `${g.plain ? esc(_cwsShort(g)) : _cwsCoded(g.contaminant, 'contaminant')}, since ${_cwsMonth(g.first)}`).join('<br>')}</div>`;
     }
     const hbTerm = glossSpan(v.health === 1 ? 'health-based violation' : 'health-based violations', 'health-based violation');
     vio += `<div class="cws-hb"><b>${v.health.toLocaleString()}</b> ${hbTerm} on record`
@@ -6418,7 +6472,8 @@
       if (groups.length > shown.length) vio += `<div class="cws-sub">and ${groups.length - shown.length} more kinds</div>`;
     }
     if (v.other) {
-      const top = (v.other_top || []).map((t) => `${_cwsCoded(t.violation, 'violation')} (${t.n})`).join('; ');
+      const top = (v.other_top || []).map((t) => (t.plain
+        ? `${esc(t.plain.text.replace(/\.$/, ''))} (${t.n})` : `${_cwsCoded(t.violation, 'violation')} (${t.n})`)).join('; ');
       vio += `<div class="cws-paper"><b>${v.other.toLocaleString()}</b> other ${v.other === 1 ? 'violation is' : 'violations are'} `
         + `${glossSpan('paperwork', 'monitoring and reporting violation')}, not contamination: a missed test, a late report or a missing notice. `
         + 'A missed test does mean the water went unchecked for that period.'

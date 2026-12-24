@@ -44,6 +44,7 @@ See the "Keeping the data fresh" section of README.md. Recommended cadence:
   * Annual   (Jan): usgs_epest, nass_crop, wind
   * Quarterly:      water_quality, superfund, sdwis
   * Twice a year:   sab (EPA publishes no schedule)
+  * Quarterly:      sdwa_ref (EPA's code descriptions, from the ECHO SDWA download)
 Example (monthly all-sources check; per-source guards skip anything unchanged):
 
     schtasks /create /tn "PesticideMap Refresh" /sc MONTHLY /d 1 /st 03:00 ^
@@ -321,6 +322,20 @@ SOURCES: list[Source] = [
             "SELECT MIN(substr(compl_per_begin_date,1,4)), "
             "       MAX(substr(compl_per_begin_date,1,4)) FROM sdwis_violations "
             "WHERE compl_per_begin_date >= '1974'").fetchone() or (None, None)),
+        allow_skip=False,
+    ),
+    Source(
+        id="sdwa_ref",
+        label="EPA ECHO — SDWA reference code descriptions",
+        loaders=[dl.load_sdwa_ref_codes_echo],
+        targets=["sdwa_ref_codes_echo"],
+        primary_target="sdwa_ref_codes_echo", primary_source_id="epa_sdwa_ref_codes",
+        # Its own source so that a failed range request cannot block the SDWIS
+        # refresh. Quarterly, like the SDWA data it describes.
+        interval_months=3, min_abs=1500, floor_frac=0.8,
+        coverage=lambda conn: (conn.execute(
+            "SELECT MIN(source_file_date), MAX(source_file_date) "
+            "FROM sdwa_ref_codes_echo").fetchone() or (None, None)),
         allow_skip=False,
     ),
     Source(

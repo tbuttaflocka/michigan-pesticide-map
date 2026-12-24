@@ -329,6 +329,31 @@
       'building, recording which are lead. EPA drew some service areas by putting a band ' +
       "(often 150 metres) around the addresses on that list. That shows where the utility's " +
       'pipes are known to run, which is narrower than an official service area.',
+    // The next six are worded from EPA's drinking-water regulations table and rule
+    // pages (epa.gov/ground-water-and-drinking-water/national-primary-drinking-water-regulations).
+    'coliform bacteria':
+      'A group of related bacteria that are, with few exceptions, not harmful to people. ' +
+      'EPA uses them as an indicator: finding them suggests other disease-causing ' +
+      'organisms may be present, so water systems must test for them regularly.',
+    'E. coli':
+      'A type of coliform bacteria that comes only from human and animal fecal waste. ' +
+      'Finding it in drinking water is a sign of fecal contamination.',
+    'turbidity':
+      'A measure of how cloudy water is. EPA uses it to indicate water quality and whether ' +
+      'filtration is working. Higher turbidity is often associated with higher levels of ' +
+      'disease-causing microorganisms.',
+    'Cryptosporidium':
+      'A microorganism found in human and animal fecal waste. In drinking water it can cause ' +
+      'gastrointestinal illness such as diarrhea, vomiting and cramps.',
+    'disinfection byproducts':
+      'Chemicals that form when the disinfectants used to kill germs in drinking water react ' +
+      'with naturally occurring material in the water. They include trihalomethanes and ' +
+      'haloacetic acids. EPA says that consumed above its standard over many years they may ' +
+      'increase health risks.',
+    'Consumer Confidence Report':
+      'The annual drinking water quality report that EPA requires every community water ' +
+      'system to send its customers by July 1. It lists the regulated contaminants found in ' +
+      'the local water.',
     'PWSID':
       "Public Water System ID: EPA's 9-character ID for one water system. Michigan systems " +
       'start with MI; systems run by a tribe and regulated directly by EPA start with 05.',

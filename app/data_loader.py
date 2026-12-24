@@ -73,6 +73,9 @@ from .config import (
     SAB_SIMPLIFY_DEG,
     SAB_SIMPLIFY_M,
     SAB_COORD_DECIMALS,
+    SDWA_REF_ZIP_URL,
+    SDWA_REF_MEMBER,
+    SDWA_REF_SUMMARY_URL,
     SAB_OFF_LAND_FRACTION,
     EGLE_OIL_GAS_WELLS_LAYER,
     FRACFOCUS_BULK_URL,
@@ -2247,6 +2250,81 @@ def _sab_query(params: dict, *, attempts: int = 4) -> dict:
             last = e
             time.sleep(4 * (i + 1))
     raise RuntimeError(f"EPA service areas query failed: {last}")
+
+
+class _HttpRangeFile(io.RawIOBase):
+    """A read-only, seekable view of a remote file using HTTP range requests, so
+    zipfile can read one small member of a very large archive."""
+
+    def __init__(self, url: str):
+        self.url, self.pos, self.transferred = url, 0, 0
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            self.size = int(r.headers["Content-Length"])
+            self.last_modified = r.headers.get("Last-Modified")
+            if (r.headers.get("Accept-Ranges") or "").lower() == "none":
+                raise RuntimeError("server does not support range requests")
+
+    def seekable(self): return True
+    def readable(self): return True
+    def tell(self): return self.pos
+
+    def seek(self, offset, whence=0):
+        self.pos = offset if whence == 0 else self.pos + offset if whence == 1 else self.size + offset
+        return self.pos
+
+    def readinto(self, b):
+        if self.pos >= self.size or not len(b):
+            return 0
+        end = min(self.size, self.pos + len(b)) - 1
+        req = urllib.request.Request(self.url, headers={
+            "Range": f"bytes={self.pos}-{end}", "User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            if r.status != 206:
+                raise RuntimeError(f"expected a partial response, got HTTP {r.status}")
+            data = r.read()
+        b[:len(data)] = data
+        self.pos += len(data)
+        self.transferred += len(data)
+        return len(data)
+
+
+def load_sdwa_ref_codes_echo(conn: sqlite3.Connection) -> int:
+    """EPA's reference-code descriptions from ECHO's SDWA bulk download, stored
+    verbatim. Reads one CSV out of the ~560 MB zip without downloading the zip."""
+    log("Loading EPA SDWA reference codes (ECHO bulk download, one file by range request)...")
+    remote = _HttpRangeFile(SDWA_REF_ZIP_URL)
+    with zipfile.ZipFile(io.BufferedReader(remote, 1 << 20)) as z:
+        names = [n for n in z.namelist() if n.split("/")[-1] == SDWA_REF_MEMBER]
+        if not names:
+            raise RuntimeError(f"{SDWA_REF_MEMBER} not found in {SDWA_REF_ZIP_URL}")
+        text = z.read(names[0]).decode("utf-8-sig")
+    file_date = None
+    if remote.last_modified:
+        try:
+            file_date = datetime.strptime(remote.last_modified, "%a, %d %b %Y %H:%M:%S %Z").date().isoformat()
+        except ValueError:
+            file_date = None
+    rows = [(r["VALUE_TYPE"], r["VALUE_CODE"], r["VALUE_DESCRIPTION"], file_date)
+            for r in csv.DictReader(io.StringIO(text, newline=""))
+            if r.get("VALUE_TYPE") and r.get("VALUE_CODE") not in (None, "")]
+    cur = conn.cursor()
+    cur.execute("DELETE FROM sdwa_ref_codes_echo")
+    cur.executemany("INSERT OR REPLACE INTO sdwa_ref_codes_echo(value_type, value_code, "
+                    "value_description, source_file_date) VALUES (?,?,?,?)", rows)
+    conn.commit()
+    n = cur.execute("SELECT COUNT(*) FROM sdwa_ref_codes_echo").fetchone()[0]
+    log(f"  SDWA reference codes: {n:,} descriptions (file dated {file_date}; "
+        f"{remote.transferred / 1e6:.1f} MB transferred of {remote.size / 1e6:.0f} MB)", level="ok")
+    record_source(
+        conn, "epa_sdwa_ref_codes", "EPA ECHO — SDWA reference code descriptions",
+        SDWA_REF_SUMMARY_URL, "ok", n,
+        f"{n:,} code descriptions from SDWA_REF_CODE_VALUES.csv in EPA's ECHO SDWA bulk download "
+        f"(file dated {file_date}). Used to name drinking-water violation, contaminant and rule "
+        f"codes; it describes codes that the Envirofacts reference table leaves blank. EPA refreshes "
+        f"the download quarterly.",
+    )
+    return n
 
 
 def _sab_vertices(geom: dict) -> int:

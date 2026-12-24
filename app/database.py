@@ -811,6 +811,21 @@ CREATE TABLE IF NOT EXISTS sdwis_ref_codes (
     PRIMARY KEY (value_type, value_code)
 );
 
+-- The same kind of table from a second EPA source: SDWA_REF_CODE_VALUES.csv in
+-- ECHO's SDWA bulk download. It is the more complete of the two (it describes
+-- every violation, contaminant and rule code in live use, where sdwis_ref_codes
+-- lacks 19 violation codes) and spells names out ("Maximum Contaminant Level
+-- Violation, Average" where Envirofacts says "MCL, Average"). Stored verbatim;
+-- neither table is edited to agree with the other. Readers prefer this one and
+-- fall back to sdwis_ref_codes.
+CREATE TABLE IF NOT EXISTS sdwa_ref_codes_echo (
+    value_type        TEXT NOT NULL,
+    value_code        TEXT NOT NULL,
+    value_description TEXT,
+    source_file_date  TEXT,            -- Last-Modified of EPA's zip, ISO date
+    PRIMARY KEY (value_type, value_code)
+);
+
 -- ===== EPA Community Water System Service Area Boundaries (ArcGIS, layer 0) =====
 -- One polygon per community water system: where EPA says the system's customers
 -- are. READ symbology_field BEFORE TRUSTING A SHAPE. In Michigan about 95% of
