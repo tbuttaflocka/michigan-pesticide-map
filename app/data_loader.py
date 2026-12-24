@@ -68,6 +68,12 @@ from .config import (
     SDWIS_TRIBAL_PRIMACY,
     SDWIS_TRIBAL_ADDRESS_STATE,
     SDWIS_PAGE_ROWS,
+    SAB_LAYER,
+    SAB_PAGE,
+    SAB_SIMPLIFY_DEG,
+    SAB_SIMPLIFY_M,
+    SAB_COORD_DECIMALS,
+    SAB_OFF_LAND_FRACTION,
     EGLE_OIL_GAS_WELLS_LAYER,
     FRACFOCUS_BULK_URL,
     FRACFOCUS_CACHE_DIR,
@@ -2224,6 +2230,208 @@ def load_sdwis(conn: sqlite3.Connection) -> int:
         f"shown as-is.",
     )
     return len(systems)
+
+
+# ---------- EPA Community Water System Service Area Boundaries ----------
+
+def _sab_query(params: dict, *, attempts: int = 4) -> dict:
+    last = None
+    for i in range(attempts):
+        try:
+            d = json.loads(http_get(
+                f"{SAB_LAYER}/query?{urllib.parse.urlencode(params)}", timeout=180))
+            if "error" in d:
+                raise RuntimeError(str(d["error"]))
+            return d
+        except Exception as e:                        # noqa: BLE001
+            last = e
+            time.sleep(4 * (i + 1))
+    raise RuntimeError(f"EPA service areas query failed: {last}")
+
+
+def _sab_vertices(geom: dict) -> int:
+    polys = geom["coordinates"] if geom["type"] == "MultiPolygon" else [geom["coordinates"]]
+    return sum(len(ring) for poly in polys for ring in poly)
+
+
+def load_sab_service_areas(conn: sqlite3.Connection) -> int:
+    """Load EPA's service area polygon for every Michigan community water system.
+
+    Selection is by PWSID only: every 'MI…' PWSID, plus the tribal PWSIDs already
+    in sdwis_water_systems. Provenance fields are stored verbatim. Overlapping
+    polygons are stored as published. Geometry work needs shapely, which only this
+    loader uses - the web app never imports it."""
+    log("Loading EPA community water system service area boundaries...")
+    try:
+        import shapely
+        from shapely.geometry import shape
+        from shapely.validation import explain_validity
+    except ImportError as e:
+        raise RuntimeError("the service-area loader needs shapely: pip install shapely") from e
+
+    cur = conn.cursor()
+    tribal = [r[0] for r in cur.execute(
+        "SELECT pwsid FROM sdwis_water_systems WHERE is_tribal = 1 ORDER BY pwsid")]
+    if not cur.execute("SELECT 1 FROM sdwis_water_systems LIMIT 1").fetchone():
+        raise RuntimeError("service areas: sdwis_water_systems is empty; load SDWIS first")
+    for p in tribal:
+        if not re.fullmatch(r"[0-9A-Z]{9}", p):
+            raise RuntimeError(f"service areas: unexpected tribal PWSID {p!r}")
+    where = f"PWSID LIKE '{SDWIS_STATE_PREFIX}%'"
+    if tribal:
+        where += " OR PWSID IN (" + ",".join(f"'{p}'" for p in tribal) + ")"
+
+    meta = json.loads(http_get(f"{SAB_LAYER}?f=json", timeout=120))
+    edit_date = _epoch_ms_to_iso((meta.get("editingInfo") or {}).get("dataLastEditDate"))
+    expected = _sab_query({"where": where, "returnCountOnly": "true", "f": "json"})["count"]
+    ids = sorted(_sab_query({"where": where, "returnIdsOnly": "true", "f": "json"})["objectIds"] or [])
+    feats = []
+    for i in range(0, len(ids), SAB_PAGE):
+        d = _sab_query({"objectIds": ",".join(map(str, ids[i:i + SAB_PAGE])),
+                        "outFields": "*", "outSR": 4326, "f": "geojson"})
+        feats += d.get("features", [])
+    pw = [f["properties"]["PWSID"] for f in feats]
+    if len(feats) != expected or len(set(pw)) != len(pw):
+        raise RuntimeError(f"service areas: pulled {len(feats)} features ({len(set(pw))} "
+                           f"distinct PWSIDs) but the service counts {expected}")
+    bad = [p for p in pw if not isinstance(p, str) or len(p) != 9]
+    if bad:
+        raise RuntimeError(f"service areas: PWSIDs that are not 9 characters: {bad[:5]}")
+
+    # Michigan county land, for the two location flags.
+    gj = json.loads(GEOJSON_PATH.read_text(encoding="utf-8"))
+    counties = [(f["properties"]["name"], shapely.make_valid(shape(f["geometry"])))
+                for f in gj["features"]]
+    land = shapely.unary_union([g for _, g in counties])
+    county_names = {re.sub(r"\.", "", n.upper()) for n, _ in counties}
+    norm = lambda s: re.sub(r"\s+COUNTY$", "", s.upper().replace(".", "").replace("SAINT ", "ST ")).strip()
+    served = {}
+    for p, c in cur.execute("SELECT pwsid, county_served FROM sdwis_geographic_areas "
+                            "WHERE county_served IS NOT NULL"):
+        for part in c.split(","):
+            if norm(part) in county_names:
+                served.setdefault(p, set()).add(norm(part))
+
+    rows, n = [], {"valid": 0, "repaired": 0, "invalid_excluded": 0}
+    for f in feats:
+        a, src = f["properties"], f["geometry"]
+        pwsid = a["PWSID"]
+        g = shape(src) if src else None
+        status, note, stored = "valid", None, None
+        if g is None or g.is_empty:
+            status, note = "invalid_excluded", "EPA published no geometry for this system."
+        elif not g.is_valid:
+            # Every invalid polygon seen so far is "nested shells": the service's
+            # GeoJSON output writes a hole as a separate filled part. Rebuilding
+            # from the linework restores the holes. The repair is accepted only
+            # if it reproduces EPA's own recorded area; otherwise the geometry is
+            # left out rather than guessed at.
+            why = re.sub(r"\[.*", "", explain_validity(g)).strip()
+            fixed = shapely.make_valid(g)
+            if fixed.geom_type == "GeometryCollection":
+                fixed = shapely.unary_union([p for p in fixed.geoms
+                                             if p.geom_type in ("Polygon", "MultiPolygon")])
+            epa_area = a.get("Shape__Area")
+            rel = abs(fixed.area - epa_area) / epa_area if epa_area else None
+            if rel is not None and rel < 1e-6 and fixed.is_valid and not fixed.is_empty:
+                g, status = fixed, "repaired"
+                note = (f"Source geometry invalid ({why}): holes were written as separate filled "
+                        f"parts. Rebuilt from the same linework; area matches EPA's recorded "
+                        f"area to {rel:.0e}, so nothing was lost.")
+            else:
+                status = "invalid_excluded"
+                note = (f"Source geometry invalid ({why}) and the repair did not reproduce EPA's "
+                        f"recorded area (relative difference "
+                        f"{'unknown' if rel is None else format(rel, '.2e')}); geometry not stored.")
+                g = None
+        n[status] += 1
+
+        touched = pct_off = None
+        flag_county, flag_land = None, 0
+        bounds = (None,) * 4
+        v_stored = deviation = None
+        if g is not None:
+            names = [nm for nm, cg in counties if cg.intersects(g)]
+            touched = "; ".join(names)
+            if served.get(pwsid):
+                flag_county = 0 if {norm(x) for x in names} & served[pwsid] else 1
+            pct_off = round(g.difference(land).area / g.area * 100, 2)
+            flag_land = 1 if pct_off > SAB_OFF_LAND_FRACTION * 100 else 0
+            simple = shapely.simplify(g, SAB_SIMPLIFY_DEG, preserve_topology=True)
+            # Round coordinates for size. Rounding (unlike snapping to a grid)
+            # never deletes a thin part; if it would make the shape invalid,
+            # the unrounded simplified shape is kept instead.
+            snapped = shapely.transform(simple, lambda c: c.round(SAB_COORD_DECIMALS))
+            if snapped.is_empty or not snapped.is_valid:
+                snapped = simple if not simple.is_empty else g
+            deviation = round(shapely.hausdorff_distance(snapped.boundary, g.boundary) * 111000, 1)
+            stored = shapely.to_geojson(snapped)
+            v_stored = int(shapely.get_num_coordinates(snapped))
+            bounds = tuple(round(x, 5) for x in snapped.bounds)
+        reasons = []
+        if status == "invalid_excluded":
+            reasons.append("no usable geometry")
+        if flag_county:
+            reasons.append("touches no county SDWIS says the system serves")
+        if flag_land:
+            reasons.append("more than a quarter of the area is off Michigan land")
+        rows.append((
+            pwsid, a.get("OBJECTID"), a.get("Symbology_Field"), a.get("Model_Method"),
+            a.get("Modification_Method"), a.get("Feature_Type"), a.get("Data_Source"),
+            a.get("Verification_Status"), a.get("Confirmed"), a.get("Original_Data_Provider"),
+            a.get("Data_Provider_Type"), a.get("Method_Details"),
+            a.get("Original_Data_Created_Date"),
+            a.get("PWS_Name"), a.get("Primacy_Agency"), a.get("Pop_Cat_5"),
+            a.get("Population_Served_Count"), a.get("Service_Connections_Count"),
+            a.get("Service_Area_Type"), a.get("Detailed_Facility_Report"),
+            a.get("Area_SqKM"), a.get("Shape__Area"),
+            stored, status, note,
+            SAB_SIMPLIFY_DEG if stored else None, SAB_SIMPLIFY_M if stored else None, deviation,
+            _sab_vertices(src) if src else None, v_stored, *bounds,
+            touched, "; ".join(sorted(served.get(pwsid, ()))) or None,
+            flag_county, pct_off, flag_land,
+            1 if reasons else 0, "; ".join(reasons) or None, edit_date))
+
+    cur.execute("DELETE FROM sab_service_areas")
+    cur.executemany(
+        f"""INSERT INTO sab_service_areas(
+             pwsid, objectid, symbology_field, model_method, modification_method, feature_type,
+             data_source, verification_status, confirmed, original_data_provider,
+             data_provider_type, method_details, original_data_created_date,
+             epa_pws_name, epa_primacy_agency, epa_pop_cat_5, epa_population_served_count,
+             epa_service_connections_count, epa_service_area_type, epa_detailed_facility_report,
+             epa_area_sqkm, epa_shape_area_sqdeg,
+             geometry_geojson, geometry_status, geometry_note, simplify_tolerance_deg,
+             simplify_tolerance_m, simplify_max_deviation_m, vertices_source, vertices_stored,
+             min_lng, min_lat, max_lng, max_lat,
+             counties_touched, sdwis_counties_served, flag_wrong_county,
+             pct_off_michigan_land, flag_off_land, map_exclude, map_exclude_reason,
+             source_edit_date)
+           VALUES ({",".join("?" * 42)})""", rows)
+
+    total = len(rows)
+    modeled = sum(1 for r in rows if r[2] == "Modeled")
+    excluded = sum(1 for r in rows if r[39])
+    record_source(
+        conn, "epa_sab",
+        "EPA Community Water System Service Area Boundaries",
+        "https://www.epa.gov/ground-water-and-drinking-water/public-water-system-service-areas",
+        "ok", total,
+        f"{total:,} Michigan community water system service areas from EPA's ArcGIS feature "
+        f"service (layer last edited {edit_date}). EPA PUBLISHES NO UPDATE SCHEDULE, so this is "
+        f"a snapshot of that date. MOST OF THESE BOUNDARIES ARE ESTIMATES: {modeled:,} of {total:,} "
+        f"({round(modeled / total * 100)}%) are modeled by EPA rather than system-sourced, and many "
+        f"system-sourced ones are EPA buffers around a utility's lead service line inventory. Each "
+        f"row says which (symbology_field, model_method, modification_method). Geometry is "
+        f"simplified to about {SAB_SIMPLIFY_M} m and is not exact; {n['repaired']} invalid source "
+        f"geometries were repaired and {n['invalid_excluded']} left out. {excluded} records are "
+        f"flagged map_exclude (wrong county, mostly off Michigan land, or no geometry). Polygons "
+        f"overlap and are stored as published. EPA's population and connection counts are from an "
+        f"older SDWIS quarter and are kept separately from the SDWIS values.",
+    )
+    log(f"  service areas: {total:,} stored ({n['valid']} valid, {n['repaired']} repaired, "
+        f"{n['invalid_excluded']} without geometry); {modeled:,} modeled; {excluded} flagged map_exclude")
+    return total
 
 
 # ---------- EGLE oil & gas wells + FracFocus disclosures ----------

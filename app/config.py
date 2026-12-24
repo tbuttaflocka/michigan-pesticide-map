@@ -331,6 +331,18 @@ SDWIS_TRIBAL_PRIMACY = "05"          # EPA Region 5 direct implementation
 SDWIS_TRIBAL_ADDRESS_STATE = "MI"
 SDWIS_PAGE_ROWS = 10000
 
+# EPA Community Water System Service Area Boundaries (ArcGIS feature service,
+# keyless). Layer 0 = one polygon per community water system, national.
+SAB_LAYER = ("https://services.arcgis.com/cJ9YHowT8TU7DUyn/arcgis/rest/services/"
+             "Water_System_Boundaries/FeatureServer/0")
+SAB_PAGE = 100                       # features per geometry request
+# Stored geometry is simplified for map serving. ~11 m: most of these boundaries
+# are modeled estimates, so finer detail carries no information.
+SAB_SIMPLIFY_DEG = 0.0001
+SAB_SIMPLIFY_M = 11
+SAB_COORD_DECIMALS = 5               # stored coordinates rounded to ~1 m
+SAB_OFF_LAND_FRACTION = 0.25         # flag when more than this share is off Michigan land
+
 # ---- EGLE Oil, Gas & Minerals — well surface locations (ArcGIS) ----
 # EGLE Geologic Resources Management Division (GRMD) publishes the RBDMS well
 # database as ArcGIS "GrmdOpenData" on the same host as the landfills layer.

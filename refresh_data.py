@@ -43,6 +43,7 @@ SCHEDULING (Windows Task Scheduler)
 See the "Keeping the data fresh" section of README.md. Recommended cadence:
   * Annual   (Jan): usgs_epest, nass_crop, wind
   * Quarterly:      water_quality, superfund, sdwis
+  * Twice a year:   sab (EPA publishes no schedule)
 Example (monthly all-sources check; per-source guards skip anything unchanged):
 
     schtasks /create /tn "PesticideMap Refresh" /sc MONTHLY /d 1 /st 03:00 ^
@@ -321,6 +322,23 @@ SOURCES: list[Source] = [
             "       MAX(substr(compl_per_begin_date,1,4)) FROM sdwis_violations "
             "WHERE compl_per_begin_date >= '1974'").fetchone() or (None, None)),
         allow_skip=False,
+    ),
+    Source(
+        id="sab",
+        label="EPA — community water system service area boundaries",
+        loaders=[dl.load_sab_service_areas],
+        targets=["sab_service_areas"],
+        primary_target="sab_service_areas", primary_source_id="epa_sab",
+        # EPA publishes no update schedule (releases so far: Sep 2025, Nov 2025,
+        # Mar 2026), so check twice a year. Listed AFTER sdwis: the loader takes
+        # its tribal PWSID list and the counties each system serves from SDWIS.
+        interval_months=6, min_abs=1000, floor_frac=0.8,
+        # Not a time series: both ends are the EPA layer's last data edit date.
+        coverage=lambda conn: (conn.execute(
+            "SELECT MIN(source_edit_date), MAX(source_edit_date) "
+            "FROM sab_service_areas").fetchone() or (None, None)),
+        allow_skip=False,
+        seed_extra=("sdwis_water_systems", "sdwis_geographic_areas"),
     ),
     Source(
         id="echo",

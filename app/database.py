@@ -811,6 +811,89 @@ CREATE TABLE IF NOT EXISTS sdwis_ref_codes (
     PRIMARY KEY (value_type, value_code)
 );
 
+-- ===== EPA Community Water System Service Area Boundaries (ArcGIS, layer 0) =====
+-- One polygon per community water system: where EPA says the system's customers
+-- are. READ symbology_field BEFORE TRUSTING A SHAPE. In Michigan about 95% of
+-- these are "Modeled" - drawn by an EPA statistical model (model_method), not by
+-- the utility. "System Sourced" ones are often EPA buffers around a utility's
+-- lead-service-line inventory (modification_method / feature_type), not a
+-- boundary the utility drew. Every EPA field is stored VERBATIM - never
+-- collapsed, ranked or reworded; an empty string and a NULL are kept as sent.
+--
+-- THE ONLY KEY IS pwsid, joined exactly to sdwis_water_systems.pwsid. No name
+-- match and no spatial match is made anywhere. EPA's population, connection and
+-- name values (epa_*) come from an older SDWIS quarter and DISAGREE with
+-- sdwis_water_systems for some systems; both are kept and neither overwrites
+-- the other. sdwis_water_systems is the fresher of the two.
+--
+-- GEOMETRY IS NOT EXACT. geometry_geojson is simplified to simplify_tolerance_deg
+-- (about simplify_tolerance_m metres) with coordinates rounded to ~1 m; the full-
+-- precision source is not stored. simplify_max_deviation_m is the measured
+-- worst-case distance between the stored shape and the source for that row. Polygons OVERLAP and are stored as published:
+-- nothing is dissolved or cut (Highland Park and Hamtramck sit inside Detroit).
+-- A point can fall in several systems.
+--
+-- map_exclude = 1 marks a record a map should leave out; the record stays.
+-- This table is a snapshot: EPA publishes no update schedule (source_edit_date).
+CREATE TABLE IF NOT EXISTS sab_service_areas (
+    pwsid                       TEXT PRIMARY KEY,   -- 9 chars, exact EPA value
+    objectid                    INTEGER,            -- EPA row id (not stable across releases)
+    -- provenance, verbatim
+    symbology_field             TEXT,               -- 'Modeled' | 'System Sourced'
+    model_method                TEXT,               -- e.g. 'Random Forest', 'Decision Tree', 'Parcel', 'OSM'
+    modification_method         TEXT,               -- e.g. 'Buffered lead service line inventory by 150 meters'
+    feature_type                TEXT,
+    data_source                 TEXT,               -- URL of the source the boundary was derived from
+    verification_status         TEXT,
+    confirmed                   TEXT,
+    original_data_provider      TEXT,
+    data_provider_type          TEXT,
+    method_details              TEXT,
+    original_data_created_date  TEXT,
+    -- EPA's attributes for the system, verbatim. NOT the SDWIS values.
+    epa_pws_name                TEXT,
+    epa_primacy_agency          TEXT,
+    epa_pop_cat_5               TEXT,
+    epa_population_served_count INTEGER,
+    epa_service_connections_count INTEGER,
+    epa_service_area_type       TEXT,
+    epa_detailed_facility_report TEXT,
+    epa_area_sqkm               REAL,
+    epa_shape_area_sqdeg        REAL,               -- EPA's own area, square degrees
+    -- geometry as stored
+    geometry_geojson            TEXT,               -- simplified; NULL when geometry_status = 'invalid_excluded'
+    geometry_status             TEXT NOT NULL,      -- 'valid' | 'repaired' | 'invalid_excluded'
+    geometry_note               TEXT,               -- what was wrong with the source geometry and what was done
+    simplify_tolerance_deg      REAL,               -- tolerance the stored geometry was simplified to
+    simplify_tolerance_m        REAL,               -- the same, approximate metres
+    simplify_max_deviation_m    REAL,               -- measured: farthest the stored outline strays from the source
+    vertices_source             INTEGER,            -- vertex count as published
+    vertices_stored             INTEGER,            -- vertex count after simplification
+    min_lng REAL, min_lat REAL, max_lng REAL, max_lat REAL,
+    -- quality flags, computed on the full-precision geometry before simplifying
+    counties_touched            TEXT,               -- Michigan counties the polygon intersects, '; '-joined
+    sdwis_counties_served       TEXT,               -- sdwis_geographic_areas.county_served at ingest, '; '-joined
+    flag_wrong_county           INTEGER,            -- 1 = touches no county SDWIS says it serves; NULL = SDWIS lists none
+    pct_off_michigan_land       REAL,               -- % of area outside Michigan county land (lake or another state)
+    flag_off_land               INTEGER NOT NULL DEFAULT 0,   -- 1 = more than a quarter off Michigan land
+    map_exclude                 INTEGER NOT NULL DEFAULT 0,   -- 1 = leave off a map; see map_exclude_reason
+    map_exclude_reason          TEXT,
+    source_edit_date            TEXT,               -- EPA layer's last data edit when pulled
+    source                      TEXT DEFAULT 'EPA_SAB'
+);
+CREATE INDEX IF NOT EXISTS ix_sab_exclude ON sab_service_areas(map_exclude);
+CREATE INDEX IF NOT EXISTS ix_sab_bbox    ON sab_service_areas(min_lat, max_lat, min_lng, max_lng);
+
+-- Active community water systems that have NO service area polygon. A view, so
+-- it is always the current sdwis_water_systems against the current polygons and
+-- cannot go stale when either side is refreshed. Exact pwsid join only.
+CREATE VIEW IF NOT EXISTS sab_missing_active_cws AS
+SELECT s.pwsid, s.pws_name, s.population_served_count, s.service_connections_count,
+       s.primary_source_code, s.is_tribal
+  FROM sdwis_water_systems s
+  LEFT JOIN sab_service_areas a ON a.pwsid = s.pwsid
+ WHERE s.pws_type_code = 'CWS' AND s.pws_activity_code = 'A' AND a.pwsid IS NULL;
+
 -- ===== EGLE oil, gas & mineral wells (GrmdOpenData ArcGIS, layer 10) =====
 -- Surface (wellhead) locations for ALL Michigan oil/gas/mineral wells (~92,577),
 -- refreshed weekly from EGLE's GRMD RBDMS database. Fields are stored as EGLE
