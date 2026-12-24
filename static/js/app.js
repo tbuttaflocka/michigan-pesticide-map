@@ -174,13 +174,17 @@
       showMarkers: false,
       markers: null,               // L.markerClusterGroup / layerGroup
     },
-    cws: {                         // community water systems (EPA SDWIS)
-      loaded: false, available: true,
-      systems: [],                 // from /api/water-systems/sites (usable coordinates only)
+    cws: {                         // drinking water systems (EPA service areas + SDWIS)
+      loaded: false, available: true, on: false,
+      areas: [],                   // service area polygons from /api/water-systems/sites
+      points: [],                  // location-only systems (a coordinate, no polygon)
       coverage: null,              // counts of what is and is not mapped
       detail: {},                  // popup records by PWSID
-      showMarkers: false,
-      markers: null,               // L.markerClusterGroup
+      layer: null,                 // L.featureGroup of polygons on _canvas
+      markers: null,               // L.layerGroup of location-only rings
+      _canvas: null,               // dedicated L.canvas() renderer (removed on hide)
+      _sel: null, _popup: null,    // outline + popup of the selected system
+      _hover: null, _hoverA: null, // hover outline and the area it is for
     },
     coalAsh: {
       loaded: false,
@@ -510,6 +514,7 @@
     // FIX B: on mobile the floating FABs (z 1500) sat on top of popup text — mark
     // the body while a popup is open so CSS can hide them, and clear it on close.
     state.map.on('popupopen', (e) => {
+      cwsHideNotice();               // a popup replaces the passing water-system note
       document.body.classList.add('popup-open');
       const p = e.popup;
       if (!p || !p.options) return;
@@ -542,7 +547,7 @@
   function pickableLayers() {
     return [
       ['Coal ash', state.coalAsh.markers],
-      ['Community water systems', state.cws.markers],
+      ['Water system (location only)', state.cws.markers],
       ['Power plants', state.powerPlants.layer],
       ['Enforcement & compliance (ECHO)', state.echo.layer],
       ['TRI industrial facilities', state.tri.markers],
@@ -609,16 +614,24 @@
       ev.stopImmediatePropagation();
       ev.preventDefault();
       showMarkerPicker(found, pt);
+      return;
+    }
+    // Water system service areas are a background area layer: a point marker
+    // under the click always wins. Only when there is none does the click go to
+    // the system(s) whose polygon contains it.
+    if (!found.length && cwsHandleClick(ev, pt)) {
+      ev.stopImmediatePropagation();
+      ev.preventDefault();
     }
   }
 
-  function showMarkerPicker(found, containerPt) {
+  function showMarkerPicker(found, containerPt, headText) {
     const rows = found.map((f, i) =>
       `<button class="mp-item" type="button" data-i="${i}">`
       + `<span class="mp-layer">${esc(f.layer)}</span>`
       + `<span class="mp-name">${esc(f.name)}</span></button>`).join('');
     const html = `<div class="marker-picker">`
-      + `<div class="mp-head">${found.length} overlapping sites — pick one</div>`
+      + `<div class="mp-head">${esc(headText || `${found.length} overlapping sites — pick one`)}</div>`
       + rows + `</div>`;
     const popup = L.popup({ className: 'marker-picker-popup', maxWidth: 300, closeButton: true, autoPan: true })
       .setLatLng(state.map.containerPointToLatLng(containerPt))
@@ -1621,7 +1634,7 @@
     { on: () => state.contam.showSites,      c: '#f85149', t: 'Contamination sites' },
     { on: () => state.contam.showZones,      c: '#e8873c', t: 'Contamination impact zones' },
     { on: () => state.spraying.showMarkers,  c: '#5dbb63', t: 'Spraying programs (directory)' },
-    { on: () => state.cws.showMarkers,       c: '#4aa3ff', t: 'Community water systems (red = unresolved health-based violation)' },
+    { on: () => state.cws.on,                c: '#4aa3ff', t: 'Drinking water systems (dashed = EPA estimate, solid = from records; red = unresolved health-based violation)' },
     { on: () => state.coalAsh.showMarkers,   c: '#e3a008', t: 'Coal ash sites (color = closure status; ⚠ = unlined)' },
     { on: () => state.tri.showSites,         c: '#d9772f', t: 'TRI facilities (size/red = more released)' },
     { on: () => state.landfill.showSites,    c: '#d96b35', t: 'Landfills & waste facilities (by type)' },
@@ -5855,37 +5868,46 @@
     </div>`;
   }
 
-  // ===================== Community water systems (EPA SDWIS) =====================
+  // ===================== Drinking water systems (EPA service areas + SDWIS) =====================
   // Treated tap water judged against drinking-water standards. Kept apart from
   // the ambient water-quality layer on purpose: different medium, different
-  // standards, no cross-reference. Only systems whose EPA coordinate passed every
-  // placeholder test are sent by the API (app/water_systems.py); the rest are
-  // counted in the coverage figures, never plotted. DOM markers in a cluster
-  // group, so there is no canvas renderer to leave behind on hide.
+  // standards, no cross-reference.
+  //
+  // The layer is EPA's service area POLYGON for each active community water
+  // system. Most are EPA model estimates; those are drawn dashed and faint, and
+  // the ones built from utility or local records solid and stronger, so the two
+  // can be told apart on the map itself. A few systems with no polygon but a
+  // trustworthy coordinate are drawn as hollow "location only" rings.
+  //
+  // Polygons are drawn on ONE dedicated canvas whose pane has pointer-events:none
+  // and whose paths are non-interactive, so the canvas can never swallow a click
+  // meant for anything else, on or off. Clicks are hit-tested here instead
+  // (cwsHandleClick, called from the map's capture-phase click handler): that is
+  // what lets a click list EVERY system covering a point, because these polygons
+  // genuinely overlap (Highland Park and Hamtramck sit inside Detroit).
+  // The renderer is still removed on hide (removeCanvasRenderer).
   const CWS_COLOR = { open: '#f85149', past: '#e3a008', none: '#4aa3ff' };
+  const _cwsKind = (s) => (s.hb_open ? 'open' : (s.hb ? 'past' : 'none'));
 
+  function cwsAreaPane() {
+    if (!state.map.getPane('cwsarea')) {
+      const p = state.map.createPane('cwsarea');
+      p.style.zIndex = 412;                // an area overlay: above counties, below every marker pane
+      p.style.pointerEvents = 'none';
+    }
+    return 'cwsarea';
+  }
   function cwsPane() {
     if (!state.map.getPane('cws')) state.map.createPane('cws').style.zIndex = 647;
     return 'cws';
-  }
-
-  function newCwsClusterLayer() {
-    if (typeof L.markerClusterGroup === 'function') {
-      return L.markerClusterGroup({
-        clusterPane: 'cws', maxClusterRadius: 42, chunkedLoading: false,
-        showCoverageOnHover: false, spiderfyOnMaxZoom: true,
-        // Popups are tall; culling off-screen markers would close one mid-autoPan.
-        removeOutsideVisibleBounds: false,
-      });
-    }
-    return L.layerGroup();
   }
 
   async function loadCws() {
     if (state.cws.loaded) return;
     const d = await api('/api/water-systems/sites');
     state.cws.available = d.available !== false;
-    state.cws.systems = d.systems || [];
+    state.cws.areas = d.areas || [];
+    state.cws.points = d.points || [];
     state.cws.coverage = d.coverage || null;
     state.cws.loaded = true;
     renderCwsCoverage();
@@ -5900,37 +5922,71 @@
       return;
     }
     const vals = {
-      active_systems_all_types: c.active_systems_all_types,
       community_active: c.community_active,
-      community_mapped: c.community_mapped,
-      community_with_coordinate: c.community_with_coordinate,
-      community_excluded: c.community_excluded,
+      areas_drawn: c.areas_drawn,
+      areas_modeled: c.areas_modeled,
+      areas_sourced: c.areas_sourced,
+      modeled_pct: Math.round((c.areas_modeled / Math.max(1, c.areas_drawn)) * 100),
+      areas_excluded: c.areas_excluded,
+      no_boundary: c.no_boundary,
+      location_only: c.location_only,
+      not_drawn_at_all: c.not_drawn_at_all,
       non_community: c.active_systems_all_types - c.community_active,
-      nt_located: c.non_transient.with_coordinate, nt_active: c.non_transient.active,
-      t_located: c.transient.with_coordinate, t_active: c.transient.active,
     };
-    document.querySelectorAll('#cws-caveat [data-cws]').forEach((el) => {
+    document.querySelectorAll('#cws-caveat [data-cws], .cws-key [data-cws]').forEach((el) => {
       const v = vals[el.getAttribute('data-cws')];
       if (typeof v === 'number') el.textContent = v.toLocaleString();
     });
     if (stats) {
-      stats.textContent = `${c.community_mapped.toLocaleString()} of ${c.community_active.toLocaleString()} community systems mapped · `
-        + `${c.mapped_with_unresolved_health} with an unresolved health-based violation`;
+      stats.textContent = `${c.areas_drawn.toLocaleString()} service areas + ${c.location_only} location-only systems, `
+        + `of ${c.community_active.toLocaleString()} community systems · ${c.unresolved_health_drawn} with an unresolved health-based violation`;
     }
   }
 
-  function renderCwsMarkers() {
+  // Estimates are dashed and faint; boundaries from utility/local records are
+  // solid and stronger. Color is the violation status in both cases.
+  function cwsAreaStyle(a) {
+    const color = CWS_COLOR[_cwsKind(a)];
+    return a.sym === 's'
+      ? { color, weight: 2, opacity: 0.95, fillColor: color, fillOpacity: 0.30 }
+      : { color, weight: 1.2, opacity: 0.85, dashArray: '5 4', fillColor: color, fillOpacity: 0.09 };
+  }
+
+  function renderCwsLayer() {
+    cwsClearSelection();
+    cwsClearHover();
+    cwsBindHover();
+    cwsHideNotice();
+    if (state.cws.layer) { state.cws.layer.remove(); state.cws.layer = null; }
     if (state.cws.markers) { state.cws.markers.remove(); state.cws.markers = null; }
-    if (!state.cws.showMarkers) { renderMarkerKeys(); return; }
+    if (!state.cws.on) {
+      removeCanvasRenderer(state.cws._canvas);
+      renderMarkerKeys();
+      return;
+    }
+    if (!state.cws._canvas) state.cws._canvas = L.canvas({ pane: cwsAreaPane(), padding: 0.3 });
+    // One multi-part path per system; the API sends them largest first, so small
+    // systems are drawn on top of the big ones that surround them.
+    const grp = L.featureGroup();
+    for (const a of state.cws.areas) {
+      if (!a._ll) a._ll = L.GeoJSON.coordsToLatLngs(a.geom.coordinates, a.geom.type === 'MultiPolygon' ? 2 : 1);
+      L.polygon(a._ll, {
+        renderer: state.cws._canvas, pane: 'cwsarea', interactive: false,
+        smoothFactor: 1.5, ...cwsAreaStyle(a),
+      }).addTo(grp);
+    }
+    grp.addTo(state.map);
+    state.cws.layer = grp;
+
+    // Location-only systems: a hollow ring, never a filled area.
     const pane = cwsPane();
-    const grp = newCwsClusterLayer();
-    for (const s of state.cws.systems) {
-      const kind = s.hb_open ? 'open' : (s.hb ? 'past' : 'none');
+    const pts = L.layerGroup();
+    for (const s of state.cws.points) {
       const m = L.marker([s.lat, s.lng], {
         pane,
         icon: L.divIcon({
           className: 'cws-divicon',
-          html: `<div class="cws-marker ${kind}" style="background:${CWS_COLOR[kind]}" title="${_rEsc(s.name)}"></div>`,
+          html: `<div class="cws-ring" style="border-color:${CWS_COLOR[_cwsKind(s)]}" title="${_rEsc(s.name)} (location only, service area unknown)"></div>`,
           iconSize: [28, 28], iconAnchor: [14, 14],
         }),
       });
@@ -5939,24 +5995,360 @@
       m.on('popupopen', async () => {
         if (m._cwsLoaded) return;
         try {
-          let d = state.cws.detail[s.pwsid];
-          if (!d) {
-            d = await api('/api/water-systems/system/' + encodeURIComponent(s.pwsid));
-            state.cws.detail[s.pwsid] = d;
-          }
+          m.setPopupContent(cwsPopupHtml(await cwsDetail(s.pwsid)));
           m._cwsLoaded = true;
-          m.setPopupContent(cwsPopupHtml(d));
         } catch (err) {
           m.setPopupContent(`<div class="cws-popup"><h4>${_rEsc(s.name)}</h4>`
             + '<p class="muted small">Could not load the EPA record for this system.</p></div>');
         }
       });
-      m._pickName = s.name;
-      grp.addLayer(m);
+      m._pickName = `${s.name} (location only)`;
+      pts.addLayer(m);
     }
-    grp.addTo(state.map);
-    state.cws.markers = grp;
+    pts.addTo(state.map);
+    state.cws.markers = pts;
     renderMarkerKeys();
+  }
+
+  async function cwsDetail(pwsid) {
+    let d = state.cws.detail[pwsid];
+    if (!d) {
+      d = await api('/api/water-systems/system/' + encodeURIComponent(pwsid));
+      state.cws.detail[pwsid] = d;
+    }
+    return d;
+  }
+
+  // ---- hit-testing: every system whose polygon contains the point ----
+  function _cwsInRing(x, y, ring) {
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const xi = ring[i][0], yi = ring[i][1], xj = ring[j][0], yj = ring[j][1];
+      if (((yi > y) !== (yj > y)) && (x < ((xj - xi) * (y - yi)) / (yj - yi) + xi)) inside = !inside;
+    }
+    return inside;
+  }
+  // 1 = inside the system's area. 2 = inside one of its outer rings but in a
+  // hole of that ring, and not inside the system by any other part: a GAP in
+  // EPA's drawing. 0 = neither. The geometry is read as ingested; a gap is only
+  // ever reported, never filled.
+  function _cwsInGeom(x, y, g) {
+    const polys = g.type === 'MultiPolygon' ? g.coordinates : [g.coordinates];
+    let gap = false;
+    for (const rings of polys) {
+      if (!_cwsInRing(x, y, rings[0])) continue;
+      let inHole = false;
+      for (let k = 1; k < rings.length; k++) if (_cwsInRing(x, y, rings[k])) { inHole = true; break; }
+      if (!inHole) return 1;
+      gap = true;
+    }
+    return gap ? 2 : 0;
+  }
+  function cwsAt(latlng) {
+    const x = latlng.lng, y = latlng.lat, hits = [], gaps = [];
+    for (const a of state.cws.areas) {
+      const b = a.bbox;
+      if (x < b[0] || x > b[2] || y < b[1] || y > b[3]) continue;
+      const r = _cwsInGeom(x, y, a.geom);
+      if (r === 1) hits.push(a); else if (r === 2) gaps.push(a);
+    }
+    const bySize = (p, q) => p.km2 - q.km2;       // smallest (most specific) first
+    return { hits: hits.sort(bySize), gaps: gaps.sort(bySize) };
+  }
+
+  // Every OTHER overlay's clickable shape under the click: PFAS hexbins, Areas of
+  // Concern, watersheds, air-toxics tracts, golf footprints. Counties are not
+  // overlays and point markers are handled before this is reached. This asks
+  // each shape the same question its own renderer would (_containsPoint), so it
+  // works for canvas and SVG layers alike.
+  const CWS_OTHER_LABEL = {
+    pfaspoly: 'PFAS · public water test area', aoc: 'Area of Concern', watersheds: 'Watershed',
+    airtox: 'Air toxics · census tract', golfpoly: 'Golf course',
+  };
+  function cwsOtherShapesAt(ev, latlng) {
+    const p = state.map.mouseEventToLayerPoint(ev);
+    const out = [];
+    state.map.eachLayer((l) => {
+      if (!(l instanceof L.Polygon) || !l.options.interactive) return;
+      if (l.options.pane === 'cwsarea' || l.options.pane === 'inspect') return;
+      if (state.geoLayer && state.geoLayer.hasLayer(l)) return;       // a county
+      if (!l._containsPoint || !l._parts || !l._containsPoint(p)) return;
+      const pr = (l.feature && l.feature.properties) || {};
+      const name = pr.name || (pr.f && pr.f.name) || (pr.t && (pr.t.name || pr.t.geoid)) || l._pickName || '';
+      const label = CWS_OTHER_LABEL[l.options.pane] || 'Map area';
+      out.push({
+        layer: label, name: name || label,
+        marker: { openPopup: () => {
+          if (l.getPopup && l.getPopup()) l.openPopup(latlng);
+          else l.fire('click', { latlng, layerPoint: p, containerPoint: state.map.latLngToContainerPoint(latlng), originalEvent: ev });
+        } },
+      });
+    });
+    return out;
+  }
+
+  // Called from the capture-phase map click handler when no point marker is
+  // under the click. Returns true when the click was taken.
+  //   - nothing of ours here            -> not taken; other layers behave as before
+  //   - exactly one thing, a system     -> its popup
+  //   - exactly one thing, a gap        -> the gap panel
+  //   - several (systems, gaps, and any other overlay's shape here) -> the shared
+  //     chooser, so no layer silently wins
+  function cwsHandleClick(ev, containerPt) {
+    if (!state.cws.on || !state.cws.areas.length) return false;
+    if (state.map.dragging && state.map.dragging.moved && state.map.dragging.moved()) return false;
+    const t = ev.target;
+    if (!t || !t.closest || t.closest('.leaflet-marker-icon')) return false;
+    const latlng = state.map.containerPointToLatLng(containerPt);
+    const { hits, gaps } = cwsAt(latlng);
+    if (!hits.length && !gaps.length) {
+      cwsMaybeNotice(ev, latlng);          // never takes the click
+      return false;
+    }
+    cwsHideNotice();
+    const others = cwsOtherShapesAt(ev, latlng);
+    if (hits.length + gaps.length + others.length === 1) {
+      if (hits.length) cwsOpenArea(hits[0], latlng); else cwsOpenGap(gaps[0], latlng);
+      return true;
+    }
+    const items = hits.map((a) => ({
+      layer: a.sym === 's' ? 'Water system · boundary from records' : 'Water system · EPA estimate',
+      name: a.name,
+      marker: { openPopup: () => cwsOpenArea(a, latlng) },
+    })).concat(gaps.map((a) => ({
+      layer: "Water system · gap in EPA's boundary",
+      name: a.name,
+      marker: { openPopup: () => cwsOpenGap(a, latlng) },
+    })), others);
+    const nSys = hits.length + gaps.length;
+    showMarkerPicker(items, containerPt, others.length
+      ? `${items.length} things on the map cover this spot. Pick one`
+      : `${nSys} water systems cover this spot. Pick one`);
+    return true;
+  }
+
+  // ---- "no boundary here" notice ----
+  // A click on land that is in no water system shape and no gap, and on no other
+  // feature, gets a short passing note so the blank map is not read as "no water
+  // system". It names no system (which one serves the spot is unknown) and it
+  // never takes the click: a county under the click is still selected as usual.
+  //
+  // "On land" is the same geometry the Cropland Data Layer is clipped to: the
+  // union of the county polygons (see cdlClipRings). Open Great Lakes water is
+  // outside every county in that file, so it gets no notice. No water mask is
+  // invented here; the outline is generalized, so narrow waters such as the
+  // Detroit River and the bays count as land.
+  function cwsOnStateLand(latlng) {
+    if (!state.geojson) return null;               // unknown: caller shows the notice
+    if (!state.cws._land) {
+      state.cws._land = state.geojson.features.filter((f) => f.geometry).map((f) => {
+        let a = 180, b = 90, c = -180, d = -90;
+        const polys = f.geometry.type === 'MultiPolygon' ? f.geometry.coordinates : [f.geometry.coordinates];
+        for (const rings of polys) for (const pt of rings[0]) {
+          if (pt[0] < a) a = pt[0]; if (pt[0] > c) c = pt[0];
+          if (pt[1] < b) b = pt[1]; if (pt[1] > d) d = pt[1];
+        }
+        return { bbox: [a, b, c, d], geom: f.geometry };
+      });
+    }
+    const x = latlng.lng, y = latlng.lat;
+    for (const f of state.cws._land) {
+      const b = f.bbox;
+      if (x < b[0] || x > b[2] || y < b[1] || y > b[3]) continue;
+      if (_cwsInGeom(x, y, f.geom) === 1) return true;
+    }
+    return false;
+  }
+  // Any clickable shape of another layer under the click (counties excepted)?
+  function cwsOtherFeatureAt(ev) {
+    const p = state.map.mouseEventToLayerPoint(ev);
+    let hit = false;
+    state.map.eachLayer((l) => {
+      if (hit || !(l instanceof L.Path) || !l.options.interactive || !l._containsPoint) return;
+      if (state.geoLayer && state.geoLayer.hasLayer(l)) return;
+      if (l instanceof L.Polygon && !l._parts) return;
+      try { if (l._containsPoint(p)) hit = true; } catch (e) { /* not drawn in this view */ }
+    });
+    return hit;
+  }
+  function cwsMaybeNotice(ev, latlng) {
+    const t = ev.target;
+    // Only a click on the bare map or a county; anything else under the pointer wins.
+    const bare = t.tagName === 'CANVAS' || t.classList.contains('leaflet-container')
+      || t.classList.contains('leaflet-tile') || !!t.closest('.leaflet-overlay-pane');
+    if (!bare || cwsOtherFeatureAt(ev) || cwsOnStateLand(latlng) === false) { cwsHideNotice(); return; }
+    let el = $('cws-notice');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'cws-notice';
+      el.className = 'cws-notice';
+      el.setAttribute('role', 'status');
+      el.innerHTML = '<b>No EPA water system boundary covers this spot.</b> '
+        + 'That does not mean no water system serves it. Many systems are not drawn on this map.';
+      document.body.appendChild(el);               // above the phone county sheet, which covers the map
+    }
+    // Centre it on the map (desktop) or on the screen (phone, where the map may
+    // be covered by the county sheet this same tap opens).
+    const r = state.map.getContainer().getBoundingClientRect();
+    const phone = window.matchMedia && window.matchMedia('(max-width: 768px)').matches;
+    el.style.left = Math.round(phone ? window.innerWidth / 2 : r.left + r.width / 2) + 'px';
+    el.style.maxWidth = Math.round(Math.min(420, (phone ? window.innerWidth : r.width) - 28)) + 'px';
+    clearTimeout(state.cws._noticeT);
+    el.classList.remove('on');
+    void el.offsetWidth;                           // restart the fade for a repeat click
+    el.classList.add('on');
+    state.cws._noticeT = setTimeout(cwsHideNotice, 6000);
+  }
+  function cwsHideNotice() {
+    clearTimeout(state.cws._noticeT);
+    const el = $('cws-notice');
+    if (el) el.classList.remove('on');
+  }
+
+  // The click fell in a gap of one system's shape. Say so; never imply that no
+  // utility serves the spot.
+  async function cwsOpenGap(a, latlng) {
+    cwsClearSelection();
+    state.cws._sel = L.polygon(a._ll, {
+      renderer: state.cws._canvas, pane: 'cwsarea', interactive: false,
+      color: '#ffffff', weight: 2.5, opacity: 0.95, fill: false,
+    }).addTo(state.map);
+    const head = `<div class="cws-popup cws-gap"><div class="cws-kicker">Gap in EPA's boundary</div><h4>${_rEsc(a.name)}</h4>`
+      + `<p>EPA's boundary for <b>${_rEsc(a.name)}</b> surrounds this spot but does not cover it. The shape has a gap here.</p>`;
+    const tail = '<p class="cws-gap-note"><b>A gap in EPA\'s drawing does not mean no utility serves this spot.</b> '
+      + 'It is a feature of how the shape was made. This map shows the shape exactly as EPA published it and does not fill gaps in.</p>'
+      + '<button type="button" class="cws-gap-open">Show this system\'s record</button></div>';
+    const popup = L.popup({ maxWidth: 340, className: 'cws-popup-wrap' })
+      .setLatLng(latlng).setContent(head + '<p class="muted small">Loading how this boundary was made…</p>' + tail)
+      .openOn(state.map);
+    state.cws._popup = popup;
+    const wire = () => {
+      const el = popup.getElement();
+      const btn = el && el.querySelector('.cws-gap-open');
+      if (btn) btn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); cwsOpenArea(a, latlng); });
+    };
+    wire();
+    try {
+      const d = await cwsDetail(a.pwsid);
+      if (state.cws._popup !== popup || !state.map.hasLayer(popup)) return;
+      popup.setContent(head + '<div class="cws-h">How this boundary was made</div>' + cwsBoundaryHtml(d.boundary) + tail);
+      wire();
+    } catch (err) { /* the gap statement above still stands without the method */ }
+  }
+
+  // ---- hover: pointer cursor + a light outline on the system under the mouse ----
+  // One mousemove listener, at most one hit-test per animation frame, and the
+  // outline is redrawn only when the system under the pointer CHANGES. It never
+  // touches the county layer or any other layer's styles.
+  function cwsClearHover() {
+    state.map.getContainer().classList.remove('cws-pointing');
+    if (state.cws._hover) { state.cws._hover.remove(); state.cws._hover = null; }
+    state.cws._hoverA = null;
+  }
+  function cwsBindHover() {
+    if (state.cws._hoverBound) return;
+    state.cws._hoverBound = true;
+    if (!(window.matchMedia && window.matchMedia('(hover: hover)').matches)) return;   // touch: no hover
+    const c = state.map.getContainer();
+    let pending = null, busy = false;
+    c.addEventListener('mousemove', (ev) => {
+      if (!state.cws.on) return;
+      pending = ev;
+      if (busy) return;
+      busy = true;
+      requestAnimationFrame(() => { busy = false; cwsHoverAt(pending); });
+    }, { passive: true });
+    c.addEventListener('mouseleave', () => { if (state.cws.on) cwsClearHover(); });
+    state.map.on('movestart zoomstart', () => { state.cws._moving = true; if (state.cws.on) cwsClearHover(); });
+    state.map.on('moveend zoomend', () => { state.cws._moving = false; });
+  }
+  function cwsHoverAt(ev) {
+    if (!state.cws.on || state.cws._moving || !state.cws._canvas) return;
+    const t = ev.target;
+    if (!t || !t.closest || t.closest('.leaflet-control, .leaflet-popup, .leaflet-marker-icon, .marker-picker')) {
+      cwsClearHover();
+      return;
+    }
+    const { hits, gaps } = cwsAt(state.map.mouseEventToLatLng(ev));
+    state.map.getContainer().classList.toggle('cws-pointing', !!(hits.length || gaps.length));
+    const top = hits[0] || null;                   // a gap gets the cursor, not an outline
+    if (top === state.cws._hoverA) return;
+    if (state.cws._hover) { state.cws._hover.remove(); state.cws._hover = null; }
+    state.cws._hoverA = top;
+    if (top) {
+      state.cws._hover = L.polygon(top._ll, {
+        renderer: state.cws._canvas, pane: 'cwsarea', interactive: false,
+        color: '#ffffff', weight: 2, opacity: 0.75, fillColor: '#ffffff', fillOpacity: 0.07,
+      }).addTo(state.map);
+    }
+  }
+
+  function cwsClearSelection() {
+    if (state.cws._sel) { state.cws._sel.remove(); state.cws._sel = null; }
+  }
+
+  async function cwsOpenArea(a, latlng) {
+    cwsClearSelection();
+    // Outline the chosen system so it is clear which of several overlapping
+    // shapes the popup is about.
+    state.cws._sel = L.polygon(a._ll, {
+      renderer: state.cws._canvas, pane: 'cwsarea', interactive: false,
+      color: '#ffffff', weight: 2.5, opacity: 0.95, fill: false,
+    }).addTo(state.map);
+    const popup = L.popup({ maxWidth: 340, className: 'cws-popup-wrap' })
+      .setLatLng(latlng)
+      .setContent(`<div class="cws-popup"><h4>${_rEsc(a.name)}</h4><p class="muted small">Loading the EPA record…</p></div>`)
+      .openOn(state.map);
+    state.cws._popup = popup;
+    try {
+      const d = await cwsDetail(a.pwsid);
+      if (state.cws._popup === popup && state.map.hasLayer(popup)) popup.setContent(cwsPopupHtml(d));
+    } catch (err) {
+      popup.setContent(`<div class="cws-popup"><h4>${_rEsc(a.name)}</h4>`
+        + '<p class="muted small">Could not load the EPA record for this system.</p></div>');
+    }
+  }
+
+  // HOW THE BOUNDARY WAS MADE. EPA's own field values are shown verbatim beside
+  // the plain-language reading; nothing here is inferred beyond those fields.
+  const CWS_MODEL_PLAIN = {
+    'Random Forest': ['a random forest model', 'random forest'],
+    'Decision Tree': ['a decision tree model', 'decision tree'],
+    'Parcel': ['property parcel data', null],
+    'OSM': ['OpenStreetMap data', null],
+  };
+  function cwsBoundaryHtml(b) {
+    if (!b) {
+      return '<div class="cws-bound loc"><b>Location only: service area unknown.</b> '
+        + 'EPA publishes no service area boundary for this system. The marker is the address EPA has on file, '
+        + 'not the area the system serves.</div>';
+    }
+    const has = (v) => v != null && String(v).trim() !== '' && String(v).trim() !== 'None';
+    let body;
+    if (b.symbology_field === 'Modeled') {
+      const m = CWS_MODEL_PLAIN[b.model_method];
+      const how = m ? (m[1] ? glossSpan(m[0], m[1]) : esc(m[0]))
+        : (has(b.model_method) ? `the method EPA labels “${esc(b.model_method)}”` : 'a method EPA does not name');
+      body = `<b>This boundary is an estimate.</b> EPA drew it using ${how}. It is EPA's estimate of where this `
+        + "utility's customers are, <b>not a boundary the utility drew</b>.";
+    } else {
+      const how = has(b.modification_method)
+        ? `EPA's description of how: “${esc(b.modification_method.trim())}”.`
+        : 'EPA does not say how it was derived.';
+      const lsl = /lead service line/i.test(`${b.modification_method || ''} ${b.feature_type || ''}`)
+        ? ` That traces where the utility's ${glossSpan('lead service line inventory')} says pipes run. It is not the same as a service area either.` : '';
+      body = '<b>This boundary comes from utility or local government records</b>, not from an EPA model. '
+        + how + lsl;
+    }
+    const tags = [`EPA's label: ${esc(b.symbology_field || 'none')}`];
+    if (has(b.model_method)) tags.push(esc(b.model_method));
+    if (has(b.feature_type)) tags.push(`built from: ${esc(b.feature_type.trim())}`);
+    if (has(b.original_data_provider)) tags.push(`provider: ${esc(b.original_data_provider.trim())}`);
+    const src = has(b.data_source) && /^https?:\/\//i.test(b.data_source.trim())
+      ? ` · <a href="${esc(b.data_source.trim())}" target="_blank" rel="noopener">source EPA used</a>` : '';
+    return `<div class="cws-bound ${b.symbology_field === 'Modeled' ? 'est' : 'rec'}">${body}`
+      + `<span class="cws-sub">${tags.join(' · ')}${src}</span>`
+      + `<span class="cws-sub">Shape simplified to about ${Math.round(b.simplify_tolerance_m || 11)} m for this map.</span></div>`;
   }
 
   // "2026-01-01" -> "Jan 2026"
@@ -6040,8 +6432,8 @@
     }
 
     const c = state.cws.coverage;
-    const cov = c ? `Only ${c.community_mapped.toLocaleString()} of Michigan's ${c.active_systems_all_types.toLocaleString()} public water systems are on this map, `
-      + 'so no dot does not mean no water system. ' : '';
+    const cov = c ? `${(c.no_boundary + c.areas_excluded).toLocaleString()} community water systems are not drawn on this map, `
+      + 'so a place outside every shape may still have a water system. ' : '';
     return `<div class="cws-popup">
       <div class="cws-tag">${glossSpan('Community water system', 'community water system')}${d.owner ? ` · ${esc(d.owner)}` : ''}${d.wholesaler ? ' · sells water to other systems' : ''}</div>
       <h4>${esc(d.name)}</h4>
@@ -6049,10 +6441,12 @@
       <div class="cws-nums"><div><b>${n(d.population)}</b><span>people served</span></div>
         <div><b>${n(d.connections)}</b><span>service connections</span></div></div>
       <div class="cws-src"><span class="k">Where the water comes from:</span> ${srcTxt}</div>
+      <div class="cws-h">How this boundary was made</div>
+      ${cwsBoundaryHtml(d.boundary)}
       <div class="cws-h">Drinking-water violations${v.first ? ` <span class="cws-sub">EPA records for this system, ${v.first.slice(0, 4)} to ${v.last.slice(0, 4)}</span>` : ''}</div>
       ${vio}
       <div class="cws-id"><span class="k">EPA's ID for this system (${glossSpan('PWSID')}):</span> <code>${esc(d.pwsid)}</code></div>
-      <div class="cws-foot">${cov}The dot is the address EPA has on file, not the area served. EPA's record runs 4 to 5 months behind. Source: EPA ${glossSpan('SDWIS')}.</div>
+      <div class="cws-foot">${cov}EPA's violation record runs 4 to 5 months behind. Sources: EPA ${glossSpan('SDWIS')} (system and violations), EPA service area boundaries (shape).</div>
     </div>`;
   }
 
@@ -7216,13 +7610,15 @@
       });
     }
 
-    // Community water systems (independent overlay).
+    // Drinking water systems: service area polygons (independent overlay).
     const cwsToggle = $('cws-systems');
     if (cwsToggle) {
       cwsToggle.addEventListener('change', async (e) => {
-        state.cws.showMarkers = e.target.checked;
+        state.cws.on = e.target.checked;
         if (e.target.checked) await loadCws();
-        renderCwsMarkers();
+        renderCwsLayer();
+        // Turning the layer on always reveals its legend and caveat box.
+        if (e.target.checked) expandSectionsForActiveLayers();
       });
     }
 

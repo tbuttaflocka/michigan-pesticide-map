@@ -307,6 +307,28 @@
       'A required way of treating or managing water, used where a contaminant is too hard ' +
       'to measure reliably at the tap. A treatment technique violation means a required ' +
       'step was not carried out; it is not a measured amount of a contaminant.',
+    'service area':
+      "The area a water system actually pipes water to. Michigan publishes no statewide " +
+      "map of these. The shapes on this map are EPA's national dataset, and most of them " +
+      "are EPA's estimates, not boundaries supplied by the utility.",
+    'modeled boundary':
+      "A service area that EPA estimated with a statistical model instead of getting it " +
+      "from the utility. The model looks at things like where buildings, parcels and town " +
+      "limits are and predicts where the system's customers probably live. It can be wrong " +
+      "by blocks or by miles.",
+    'random forest':
+      'A machine-learning method that combines many simple decision rules learned from ' +
+      'known examples. EPA used one to predict which areas a water system serves when it ' +
+      'had no boundary from the utility. The result is a prediction, not a record.',
+    'decision tree':
+      'A set of if-then rules a computer follows to reach a prediction. EPA used one to ' +
+      'estimate some water system service areas when it had no boundary from the utility. ' +
+      'The result is a prediction, not a record.',
+    'lead service line inventory':
+      "A utility's required list of the pipes that connect its water mains to each " +
+      'building, recording which are lead. EPA drew some service areas by putting a band ' +
+      "(often 150 metres) around the addresses on that list. That shows where the utility's " +
+      'pipes are known to run, which is narrower than an official service area.',
     'PWSID':
       "Public Water System ID: EPA's 9-character ID for one water system. Michigan systems " +
       'start with MI; systems run by a tribe and regulated directly by EPA start with 05.',

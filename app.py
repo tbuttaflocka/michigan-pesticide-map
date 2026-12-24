@@ -3336,10 +3336,12 @@ def api_coal_ash_sites():
     return jsonify(payload)
 
 
-# ---------------- Community water systems (EPA SDWIS) ----------------
-# Points only. app/water_systems.py tests every EPA coordinate and maps a system
-# only when its point is not a placeholder; the rest are counted, not plotted.
-# Both routes answer "unavailable" on a database that predates the SDWIS ingest.
+# ---------------- Drinking water systems (EPA service areas + SDWIS) ----------------
+# EPA service area polygons for active community water systems, plus a point for
+# the few systems that have a trustworthy coordinate and no polygon. See
+# app/water_systems.py. Both routes answer "unavailable" on a database that
+# predates the SDWIS or service-area ingests. The layer payload is ~2.5 MB of
+# geometry, so it is serialized and gzipped once per database file, not per request.
 _CWS_CACHE = {"mtime": None, "payload": None}
 _CWS_LOCK = threading.Lock()
 
@@ -3354,10 +3356,10 @@ def _cws_payload() -> dict:
             return _CWS_CACHE["payload"]
         conn = db()
         try:
-            if not water_systems.available(conn):
-                payload = {"available": False, "systems": [], "coverage": None}
+            if not (water_systems.available(conn) and water_systems.has_boundaries(conn)):
+                payload = {"available": False, "areas": [], "points": [], "coverage": None}
             else:
-                payload = water_systems.build(conn)
+                payload = water_systems.layer(conn)
                 row = conn.execute(
                     "SELECT last_success, notes FROM data_sources WHERE source_id='epa_sdwis'"
                 ).fetchone()
@@ -3366,6 +3368,8 @@ def _cws_payload() -> dict:
                 payload["submission_quarter"] = m.group(1) if m else None
         finally:
             conn.close()
+        raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        payload = (raw, gzip.compress(raw, 6))
         _CWS_CACHE["mtime"] = mtime
         _CWS_CACHE["payload"] = payload
         return payload
@@ -3373,15 +3377,21 @@ def _cws_payload() -> dict:
 
 @app.route("/api/water-systems/sites")
 def api_water_systems_sites():
-    """Active community water systems that have a usable EPA coordinate, plus the
-    coverage counts that say how many are NOT on the map and why."""
-    return jsonify(_cws_payload())
+    """Service area polygons and location-only points for active community water
+    systems, plus the coverage counts that say what is NOT on the map and why."""
+    raw, zipped = _cws_payload()
+    if "gzip" in request.headers.get("Accept-Encoding", "").lower():
+        resp = app.response_class(zipped, mimetype="application/json")
+        resp.headers["Content-Encoding"] = "gzip"
+        resp.headers["Vary"] = "Accept-Encoding"
+        return resp
+    return app.response_class(raw, mimetype="application/json")
 
 
 @app.route("/api/water-systems/system/<pwsid>")
 def api_water_system(pwsid: str):
-    """Popup detail for one system: who it serves, its source, and its violations
-    split into health-based and paperwork."""
+    """Popup detail for one system: who it serves, its source, how EPA made its
+    boundary, and its violations split into health-based and paperwork."""
     if not re.fullmatch(r"[A-Za-z0-9]{9}", pwsid):
         abort(404, "bad PWSID")
     conn = db()

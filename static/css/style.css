@@ -3002,12 +3002,44 @@ body.search-open .active-layer-badge { display: none; }
 
 /* ---------- Community water systems (EPA SDWIS) ---------- */
 .cws-divicon { background: transparent; border: 0; }
-.cws-marker {                       /* a water drop */
-  width: 18px; height: 18px; margin: 5px;
-  border-radius: 0 50% 50% 50%; transform: rotate(45deg);
-  border: 2px solid #fff; box-shadow: 0 1px 5px rgba(0,0,0,.7);
+.cws-ring {                         /* location only: hollow, never a filled area */
+  width: 16px; height: 16px; margin: 6px; border-radius: 50%; box-sizing: border-box;
+  border: 3px solid #4aa3ff; background: rgba(13,17,23,.55);
+  box-shadow: 0 0 0 1.5px #fff, 0 1px 5px rgba(0,0,0,.7);
 }
-.cws-marker.open { box-shadow: 0 0 0 3px rgba(248,81,73,.5), 0 1px 5px rgba(0,0,0,.7); }
+.cws-ring.key { display: inline-block; width: 11px; height: 11px; margin: 0 5px 0 1px; border-width: 2px; vertical-align: -1px; }
+.cws-key-h { color: var(--text); font-weight: 700; margin-top: 3px; }
+.cws-sw {                           /* legend swatch for the two boundary kinds */
+  display: inline-block; width: 22px; height: 11px; margin-right: 5px; vertical-align: -1px; border-radius: 2px;
+}
+.cws-sw.est { border: 1.5px dashed #4aa3ff; background: rgba(74,163,255,.09); }
+.cws-sw.rec { border: 2px solid #4aa3ff; background: rgba(74,163,255,.30); }
+/* hovering a water system shape: the shapes are drawn on a click-transparent
+   canvas, so the pointer is set on the map container instead */
+.leaflet-container.cws-pointing, .leaflet-container.cws-pointing .leaflet-interactive { cursor: pointer; }
+/* passing note for a click that is in no water system shape: not a popup, never
+   clickable, fades by itself */
+.cws-notice {
+  position: fixed; left: 50%; bottom: 30px; transform: translateX(-50%); z-index: 6000;
+  max-width: 420px; width: max-content; padding: 8px 12px; border-radius: 8px;
+  background: rgba(22,27,34,.94); color: var(--text); border: 1px solid rgba(74,163,255,.55);
+  font-size: 12.5px; line-height: 1.4; box-shadow: 0 2px 10px rgba(0,0,0,.5);
+  pointer-events: none; opacity: 0; visibility: hidden; transition: opacity .25s, visibility .25s;
+}
+.cws-notice.on { opacity: 1; visibility: visible; }
+@media (max-width: 768px) { .cws-notice { bottom: auto; top: 10px; } }
+.cws-popup .cws-kicker { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: #e3a008; }
+.cws-popup.cws-gap p { margin: 6px 0; }
+.cws-popup .cws-gap-note { padding: 7px 9px; border-radius: 5px; border: 1px solid rgba(74,163,255,.5); background: rgba(74,163,255,.08); }
+.cws-popup .cws-gap-open {
+  min-height: 44px; width: 100%; margin-top: 4px; padding: 8px 10px; border-radius: 6px; cursor: pointer;
+  border: 1px solid var(--line); background: transparent; color: var(--text); font: inherit; font-weight: 600;
+}
+.cws-popup .cws-gap-open:hover { border-color: #4aa3ff; }
+.cws-popup .cws-bound { margin: 4px 0; padding: 7px 9px; border-radius: 5px; border: 1px solid var(--line); }
+.cws-popup .cws-bound.est { border-style: dashed; border-color: rgba(227,160,8,.7); background: rgba(227,160,8,.08); }
+.cws-popup .cws-bound.rec { background: rgba(74,163,255,.08); }
+.cws-popup .cws-bound.loc { border-style: dotted; background: rgba(139,148,158,.12); }
 .cws-key { display: flex; flex-direction: column; gap: 3px; margin: 2px 0 8px 22px; color: var(--muted); }
 .cws-dot {
   display: inline-block; width: 9px; height: 9px; border-radius: 50%;

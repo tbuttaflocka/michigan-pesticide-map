@@ -1,6 +1,14 @@
-"""Community water systems map layer (EPA SDWIS), points only.
+"""Drinking water systems map layer: EPA service area polygons, plus a few points.
 
-SDWIS holds no coordinates. The only location for a system is the one on its
+The layer is EPA's service area polygon for each active community water system
+(sab_service_areas, joined on the exact PWSID). Polygons flagged map_exclude are
+left out. Most polygons are EPA model estimates, and the layer says so per system.
+
+A system with no polygon at all is drawn as a point ONLY if EPA's coordinate for
+it passes every placeholder test below. That is a few dozen systems; the rest
+are counted in the coverage figures and not drawn.
+
+About those coordinates: SDWIS holds none. The only location for a system is the one on its
 ECHO/FRS facility row, reached through the exact PWSID link the ingest stores in
 echo_facilities.matched_sdwa_ids. Most of those coordinates are NOT a surveyed
 location: EPA stacks hundreds of systems on one placeholder point per county, or
@@ -255,6 +263,82 @@ def build(conn: sqlite3.Connection) -> dict:
     return {"available": True, "systems": pts, "coverage": coverage}
 
 
+def has_boundaries(conn: sqlite3.Connection) -> bool:
+    return _table_exists(conn.cursor(), "sab_service_areas")
+
+
+def layer(conn: sqlite3.Connection) -> dict:
+    """The whole map layer: usable service area polygons for active community
+    systems, the location-only points, and the counts of what is not drawn."""
+    base = build(conn)
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    viol = {r["pwsid"]: r for r in cur.execute(
+        "SELECT pwsid, SUM(is_health_based_ind='Y') AS hb, "
+        "SUM(is_health_based_ind='Y' AND compliance_status_code IN ('O','K')) AS hb_open "
+        "FROM sdwis_violations GROUP BY pwsid")}
+    areas = []
+    n_active_poly = 0
+    for r in cur.execute(
+            "SELECT s.pwsid, s.pws_name, s.population_served_count, s.primary_source_code, "
+            "       a.symbology_field, a.geometry_geojson, a.map_exclude, a.epa_area_sqkm, "
+            "       a.min_lng, a.min_lat, a.max_lng, a.max_lat "
+            "FROM sab_service_areas a JOIN sdwis_water_systems s ON s.pwsid = a.pwsid "
+            "WHERE s.pws_type_code='CWS' AND s.pws_activity_code='A' "
+            "ORDER BY a.epa_area_sqkm DESC"):          # big first, so small ones draw on top
+        n_active_poly += 1
+        if r["map_exclude"] or not r["geometry_geojson"]:
+            continue
+        v = viol.get(r["pwsid"])
+        areas.append({
+            "pwsid": r["pwsid"], "name": r["pws_name"], "pop": r["population_served_count"],
+            # 'm' = EPA model estimate; 's' = system sourced. Anything else is
+            # treated as an estimate on the map; the popup shows EPA's own words.
+            "sym": "s" if r["symbology_field"] == "System Sourced" else "m",
+            "hb": (v["hb"] if v else 0) or 0,
+            "hb_open": (v["hb_open"] if v else 0) or 0,
+            "km2": round(r["epa_area_sqkm"] or 0, 3),
+            "bbox": [r["min_lng"], r["min_lat"], r["max_lng"], r["max_lat"]],
+            "geom": json.loads(r["geometry_geojson"]),
+        })
+    with_any_polygon = {r[0] for r in cur.execute("SELECT pwsid FROM sab_service_areas")}
+    points = [p for p in base["systems"] if p["pwsid"] not in with_any_polygon]
+    missing = cur.execute("SELECT COUNT(*) FROM sab_missing_active_cws").fetchone()[0]
+    tol = cur.execute("SELECT MAX(simplify_tolerance_m), MAX(simplify_max_deviation_m) "
+                      "FROM sab_service_areas").fetchone()
+    c = base["coverage"]
+    coverage = {
+        "active_systems_all_types": c["active_systems_all_types"],
+        "community_active": c["community_active"],
+        "areas_drawn": len(areas),
+        "areas_modeled": sum(1 for a in areas if a["sym"] == "m"),
+        "areas_sourced": sum(1 for a in areas if a["sym"] == "s"),
+        "areas_excluded": n_active_poly - len(areas),
+        "no_boundary": missing,
+        "location_only": len(points),
+        "not_drawn_at_all": missing - len(points),
+        "population_drawn": sum(a["pop"] or 0 for a in areas),
+        "population_all_community": c["population_all_community"],
+        "unresolved_health_drawn": sum(1 for a in areas if a["hb_open"])
+                                   + sum(1 for p in points if p["hb_open"]),
+        "simplify_tolerance_m": tol[0], "simplify_max_deviation_m": tol[1],
+        "non_transient": c["non_transient"], "transient": c["transient"],
+    }
+    return {"available": True, "areas": areas, "points": points, "coverage": coverage}
+
+
+def _boundary(cur, pwsid: str):
+    """How EPA made this system's boundary, in EPA's own words (verbatim)."""
+    if not _table_exists(cur, "sab_service_areas"):
+        return None
+    r = cur.execute(
+        "SELECT symbology_field, model_method, modification_method, feature_type, data_source, "
+        "original_data_provider, data_provider_type, verification_status, confirmed, "
+        "geometry_status, simplify_tolerance_m, epa_area_sqkm, map_exclude, map_exclude_reason, "
+        "source_edit_date FROM sab_service_areas WHERE pwsid=?", (pwsid,)).fetchone()
+    return dict(r) if r else None
+
+
 def _ref(cur) -> dict:
     out = defaultdict(dict)
     for t, c, d in cur.execute(
@@ -355,6 +439,7 @@ def detail(conn: sqlite3.Connection, pwsid: str):
                    "epa_label": ref["PRIMARY_SOURCE_CODE"].get(code or "") or None},
         "owner": ref["OWNER_TYPE_CODE"].get(s["owner_type_code"] or "") or None,
         "wholesaler": s["is_wholesaler_ind"] == "Y",
+        "boundary": _boundary(cur, pwsid),
         "violations": {
             "total": hb + other, "health": hb, "health_unresolved": hb_open, "other": other,
             "first": first_date, "last": last_date,
