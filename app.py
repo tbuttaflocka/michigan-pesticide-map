@@ -31,6 +31,7 @@ from app import airtoxics_data
 from app import ust_data
 from app import spraying_programs
 from app import coal_ash_data
+from app import water_systems
 from app import aoc_data
 from app import county_export
 from app import tri_reference
@@ -3333,6 +3334,67 @@ def api_coal_ash_sites():
     for s in payload["sites"]:
         s["crosslinks"] = _coal_ash_crosslinks(conn, s)
     return jsonify(payload)
+
+
+# ---------------- Community water systems (EPA SDWIS) ----------------
+# Points only. app/water_systems.py tests every EPA coordinate and maps a system
+# only when its point is not a placeholder; the rest are counted, not plotted.
+# Both routes answer "unavailable" on a database that predates the SDWIS ingest.
+_CWS_CACHE = {"mtime": None, "payload": None}
+_CWS_LOCK = threading.Lock()
+
+
+def _cws_payload() -> dict:
+    try:
+        mtime = Path(DB_PATH).stat().st_mtime
+    except OSError:
+        mtime = None
+    with _CWS_LOCK:
+        if _CWS_CACHE["payload"] is not None and _CWS_CACHE["mtime"] == mtime:
+            return _CWS_CACHE["payload"]
+        conn = db()
+        try:
+            if not water_systems.available(conn):
+                payload = {"available": False, "systems": [], "coverage": None}
+            else:
+                payload = water_systems.build(conn)
+                row = conn.execute(
+                    "SELECT last_success, notes FROM data_sources WHERE source_id='epa_sdwis'"
+                ).fetchone()
+                payload["as_of"] = row[0] if row else None
+                m = re.search(r"submission quarter (\d{4}Q\d)", (row[1] if row else "") or "")
+                payload["submission_quarter"] = m.group(1) if m else None
+        finally:
+            conn.close()
+        _CWS_CACHE["mtime"] = mtime
+        _CWS_CACHE["payload"] = payload
+        return payload
+
+
+@app.route("/api/water-systems/sites")
+def api_water_systems_sites():
+    """Active community water systems that have a usable EPA coordinate, plus the
+    coverage counts that say how many are NOT on the map and why."""
+    return jsonify(_cws_payload())
+
+
+@app.route("/api/water-systems/system/<pwsid>")
+def api_water_system(pwsid: str):
+    """Popup detail for one system: who it serves, its source, and its violations
+    split into health-based and paperwork."""
+    if not re.fullmatch(r"[A-Za-z0-9]{9}", pwsid):
+        abort(404, "bad PWSID")
+    conn = db()
+    try:
+        if not water_systems.available(conn):
+            return jsonify({"found": False, "available": False}), 404
+        d = water_systems.detail(conn, pwsid.upper())
+    finally:
+        conn.close()
+    if d is None:
+        return jsonify({"found": False}), 404
+    d["found"] = True
+    return jsonify(d)
 
 
 @app.route("/api/contamination/county/<fips>")

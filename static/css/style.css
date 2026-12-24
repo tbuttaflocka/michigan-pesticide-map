@@ -3000,6 +3000,62 @@ body.search-open .active-layer-badge { display: none; }
   }
 }
 
+/* ---------- Community water systems (EPA SDWIS) ---------- */
+.cws-divicon { background: transparent; border: 0; }
+.cws-marker {                       /* a water drop */
+  width: 18px; height: 18px; margin: 5px;
+  border-radius: 0 50% 50% 50%; transform: rotate(45deg);
+  border: 2px solid #fff; box-shadow: 0 1px 5px rgba(0,0,0,.7);
+}
+.cws-marker.open { box-shadow: 0 0 0 3px rgba(248,81,73,.5), 0 1px 5px rgba(0,0,0,.7); }
+.cws-key { display: flex; flex-direction: column; gap: 3px; margin: 2px 0 8px 22px; color: var(--muted); }
+.cws-dot {
+  display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+  border: 1px solid #fff; margin-right: 5px; vertical-align: -1px;
+}
+.cws-caveat-box {
+  margin: 4px 0 10px; padding: 9px 11px; border-radius: 6px; line-height: 1.5;
+  background: rgba(227,160,8,.09); border: 1px solid rgba(227,160,8,.45); color: var(--text);
+}
+.cws-caveat-box p { margin: 0 0 7px; }
+.cws-caveat-box p:last-child { margin-bottom: 0; color: var(--muted); }
+.cws-popup-wrap .leaflet-popup-content-wrapper {
+  background: var(--bg-2); color: var(--text); border: 1px solid var(--line);
+}
+.cws-popup-wrap .leaflet-popup-tip { background: var(--bg-2); }
+.cws-popup { max-width: 330px; font-size: 12.5px; line-height: 1.45; }
+.cws-popup .cws-tag { color: var(--muted); font-size: 11px; }
+.cws-popup h4 { margin: 2px 0 2px; font-size: 14.5px; color: var(--text); }
+.cws-popup .cws-served { color: var(--muted); font-size: 11.5px; margin-bottom: 7px; }
+.cws-popup .cws-nums { display: flex; gap: 18px; margin: 6px 0; }
+.cws-popup .cws-nums b { display: block; font-size: 15px; color: var(--text); }
+.cws-popup .cws-nums span { color: var(--muted); font-size: 11px; }
+.cws-popup .cws-src { margin: 7px 0; }
+.cws-popup .cws-src .k, .cws-popup .cws-id .k { color: var(--muted); }
+.cws-popup .cws-h { font-weight: 700; font-size: 12px; margin: 10px 0 4px; color: var(--text); }
+.cws-popup .cws-open {
+  margin: 6px 0; padding: 7px 9px; border-radius: 5px;
+  background: rgba(248,81,73,.15); border: 1px solid rgba(248,81,73,.55); color: #ffb1ab;
+}
+.cws-popup .cws-open b { color: #ff8078; font-size: 13px; }
+.cws-popup .cws-hb { font-size: 13px; }
+.cws-popup .cws-hb b { font-size: 15px; }
+.cws-popup ul { margin: 4px 0 4px; padding-left: 16px; }
+.cws-popup li { margin: 4px 0; }
+.cws-popup .cws-sub { color: var(--muted); font-size: 11px; display: block; }
+.cws-popup .cws-nodesc { color: var(--muted); font-style: italic; }
+.cws-popup .cws-st-open { color: #ff8078; font-weight: 700; }
+.cws-popup .cws-paper {
+  margin: 8px 0 4px; padding: 6px 9px; border-radius: 5px;
+  background: rgba(139,148,158,.12); border: 1px solid var(--line);
+}
+.cws-popup .cws-id { margin-top: 9px; }
+.cws-popup .cws-id code { font-size: 12px; color: var(--text); }
+.cws-popup .cws-foot {
+  margin-top: 8px; padding-top: 7px; border-top: 1px solid var(--line);
+  color: var(--muted); font-size: 11px; line-height: 1.45;
+}
+
 /* ============ Cross-layer chemical search ("Trace a chemical") ============ */
 .xchem-card { width: min(760px, 94vw); }
 .xchem-card h2 { margin: 0 0 6px; font-size: 20px; }

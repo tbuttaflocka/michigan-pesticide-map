@@ -285,6 +285,35 @@
       'public body such as a public university. Because it is a "public body," its grounds ' +
       'records — including pesticide applications — can generally be requested under ' +
       "Michigan's Freedom of Information Act, unlike a privately-owned course.",
+    'community water system':
+      'A public water system that serves the same people year-round where they live: a ' +
+      'city or township utility, a mobile home park, an apartment complex or a subdivision ' +
+      'with its own wells. EPA calls it a CWS. It is the kind of system most people mean by ' +
+      '"my water company."',
+    'public water system':
+      'Any system that pipes drinking water to at least 25 people or 15 connections. There ' +
+      'are three kinds: community systems (where people live), non-transient systems (the ' +
+      'same people most days, such as a school or factory with its own well) and transient ' +
+      'systems (people passing through, such as a campground or restaurant).',
+    'health-based violation':
+      'A violation EPA counts as bearing directly on health: a contaminant measured above ' +
+      'its legal limit, a disinfectant above its limit, or a required treatment step that ' +
+      'was not done. Violations for a missed test or a late report are NOT health-based.',
+    'monitoring and reporting violation':
+      'A paperwork violation: the system missed a required test, tested late, or did not ' +
+      'send a required report or notice. It is not a finding that the water was ' +
+      'contaminated, but a missed test does mean the water went unchecked for that period.',
+    'treatment technique':
+      'A required way of treating or managing water, used where a contaminant is too hard ' +
+      'to measure reliably at the tap. A treatment technique violation means a required ' +
+      'step was not carried out; it is not a measured amount of a contaminant.',
+    'PWSID':
+      "Public Water System ID: EPA's 9-character ID for one water system. Michigan systems " +
+      'start with MI; systems run by a tribe and regulated directly by EPA start with 05.',
+    'SDWIS':
+      "Safe Drinking Water Information System: EPA's national database of public water " +
+      'systems and their violations, built from what the states report each quarter. It ' +
+      'runs about four to five months behind events.',
     'MCL':
       'Maximum Contaminant Level — the legal limit for a chemical in public drinking ' +
       'water, set by the EPA to protect HUMAN health. A result above the MCL exceeds the ' +

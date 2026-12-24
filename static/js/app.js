@@ -174,6 +174,14 @@
       showMarkers: false,
       markers: null,               // L.markerClusterGroup / layerGroup
     },
+    cws: {                         // community water systems (EPA SDWIS)
+      loaded: false, available: true,
+      systems: [],                 // from /api/water-systems/sites (usable coordinates only)
+      coverage: null,              // counts of what is and is not mapped
+      detail: {},                  // popup records by PWSID
+      showMarkers: false,
+      markers: null,               // L.markerClusterGroup
+    },
     coalAsh: {
       loaded: false,
       sites: [],                   // from /api/coal-ash/sites
@@ -534,6 +542,7 @@
   function pickableLayers() {
     return [
       ['Coal ash', state.coalAsh.markers],
+      ['Community water systems', state.cws.markers],
       ['Power plants', state.powerPlants.layer],
       ['Enforcement & compliance (ECHO)', state.echo.layer],
       ['TRI industrial facilities', state.tri.markers],
@@ -1612,6 +1621,7 @@
     { on: () => state.contam.showSites,      c: '#f85149', t: 'Contamination sites' },
     { on: () => state.contam.showZones,      c: '#e8873c', t: 'Contamination impact zones' },
     { on: () => state.spraying.showMarkers,  c: '#5dbb63', t: 'Spraying programs (directory)' },
+    { on: () => state.cws.showMarkers,       c: '#4aa3ff', t: 'Community water systems (red = unresolved health-based violation)' },
     { on: () => state.coalAsh.showMarkers,   c: '#e3a008', t: 'Coal ash sites (color = closure status; ⚠ = unlined)' },
     { on: () => state.tri.showSites,         c: '#d9772f', t: 'TRI facilities (size/red = more released)' },
     { on: () => state.landfill.showSites,    c: '#d96b35', t: 'Landfills & waste facilities (by type)' },
@@ -5845,6 +5855,207 @@
     </div>`;
   }
 
+  // ===================== Community water systems (EPA SDWIS) =====================
+  // Treated tap water judged against drinking-water standards. Kept apart from
+  // the ambient water-quality layer on purpose: different medium, different
+  // standards, no cross-reference. Only systems whose EPA coordinate passed every
+  // placeholder test are sent by the API (app/water_systems.py); the rest are
+  // counted in the coverage figures, never plotted. DOM markers in a cluster
+  // group, so there is no canvas renderer to leave behind on hide.
+  const CWS_COLOR = { open: '#f85149', past: '#e3a008', none: '#4aa3ff' };
+
+  function cwsPane() {
+    if (!state.map.getPane('cws')) state.map.createPane('cws').style.zIndex = 647;
+    return 'cws';
+  }
+
+  function newCwsClusterLayer() {
+    if (typeof L.markerClusterGroup === 'function') {
+      return L.markerClusterGroup({
+        clusterPane: 'cws', maxClusterRadius: 42, chunkedLoading: false,
+        showCoverageOnHover: false, spiderfyOnMaxZoom: true,
+        // Popups are tall; culling off-screen markers would close one mid-autoPan.
+        removeOutsideVisibleBounds: false,
+      });
+    }
+    return L.layerGroup();
+  }
+
+  async function loadCws() {
+    if (state.cws.loaded) return;
+    const d = await api('/api/water-systems/sites');
+    state.cws.available = d.available !== false;
+    state.cws.systems = d.systems || [];
+    state.cws.coverage = d.coverage || null;
+    state.cws.loaded = true;
+    renderCwsCoverage();
+  }
+
+  // Fill the caveat box and the stats line with the live counts.
+  function renderCwsCoverage() {
+    const stats = $('cws-stats');
+    const c = state.cws.coverage;
+    if (!state.cws.available || !c) {
+      if (stats) stats.textContent = 'Water system data is not loaded in this copy of the database.';
+      return;
+    }
+    const vals = {
+      active_systems_all_types: c.active_systems_all_types,
+      community_active: c.community_active,
+      community_mapped: c.community_mapped,
+      community_with_coordinate: c.community_with_coordinate,
+      community_excluded: c.community_excluded,
+      non_community: c.active_systems_all_types - c.community_active,
+      nt_located: c.non_transient.with_coordinate, nt_active: c.non_transient.active,
+      t_located: c.transient.with_coordinate, t_active: c.transient.active,
+    };
+    document.querySelectorAll('#cws-caveat [data-cws]').forEach((el) => {
+      const v = vals[el.getAttribute('data-cws')];
+      if (typeof v === 'number') el.textContent = v.toLocaleString();
+    });
+    if (stats) {
+      stats.textContent = `${c.community_mapped.toLocaleString()} of ${c.community_active.toLocaleString()} community systems mapped · `
+        + `${c.mapped_with_unresolved_health} with an unresolved health-based violation`;
+    }
+  }
+
+  function renderCwsMarkers() {
+    if (state.cws.markers) { state.cws.markers.remove(); state.cws.markers = null; }
+    if (!state.cws.showMarkers) { renderMarkerKeys(); return; }
+    const pane = cwsPane();
+    const grp = newCwsClusterLayer();
+    for (const s of state.cws.systems) {
+      const kind = s.hb_open ? 'open' : (s.hb ? 'past' : 'none');
+      const m = L.marker([s.lat, s.lng], {
+        pane,
+        icon: L.divIcon({
+          className: 'cws-divicon',
+          html: `<div class="cws-marker ${kind}" style="background:${CWS_COLOR[kind]}" title="${_rEsc(s.name)}"></div>`,
+          iconSize: [28, 28], iconAnchor: [14, 14],
+        }),
+      });
+      m.bindPopup(`<div class="cws-popup"><h4>${_rEsc(s.name)}</h4><p class="muted small">Loading the EPA record…</p></div>`,
+        { maxWidth: 340, className: 'cws-popup-wrap' });
+      m.on('popupopen', async () => {
+        if (m._cwsLoaded) return;
+        try {
+          let d = state.cws.detail[s.pwsid];
+          if (!d) {
+            d = await api('/api/water-systems/system/' + encodeURIComponent(s.pwsid));
+            state.cws.detail[s.pwsid] = d;
+          }
+          m._cwsLoaded = true;
+          m.setPopupContent(cwsPopupHtml(d));
+        } catch (err) {
+          m.setPopupContent(`<div class="cws-popup"><h4>${_rEsc(s.name)}</h4>`
+            + '<p class="muted small">Could not load the EPA record for this system.</p></div>');
+        }
+      });
+      m._pickName = s.name;
+      grp.addLayer(m);
+    }
+    grp.addTo(state.map);
+    state.cws.markers = grp;
+    renderMarkerKeys();
+  }
+
+  // "2026-01-01" -> "Jan 2026"
+  function _cwsMonth(d) {
+    if (!d || d.length < 7) return '';
+    const mo = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][+d.slice(5, 7) - 1];
+    return `${mo || ''} ${d.slice(0, 4)}`.trim();
+  }
+  // EPA's own description for a code. Where EPA publishes none, the raw code and
+  // a plain statement of that — never a description of our own.
+  function _cwsCoded(c, noun) {
+    if (!c) return `<span class="cws-nodesc">no ${noun} recorded</span>`;
+    return c.described
+      ? esc(c.described)
+      : `${noun} code ${esc(c.code)} <span class="cws-nodesc">(EPA publishes no description for this code)</span>`;
+  }
+  function _cwsTitle(s) {
+    return String(s || '').toLowerCase().replace(/(^|[\s\-/(])([a-z])/g, (m, a, b) => a + b.toUpperCase());
+  }
+
+  function cwsPopupHtml(d) {
+    const v = d.violations;
+    const n = (x) => (x == null ? '—' : Number(x).toLocaleString());
+    const pl = (k, one, many) => `${k.toLocaleString()} ${k === 1 ? one : many}`;
+
+    // 1. name and the place it serves
+    const cities = (d.cities_served || []).map(_cwsTitle);
+    const cityTxt = cities.length > 5 ? `${cities.slice(0, 5).join(', ')} and ${cities.length - 5} more` : cities.join(', ');
+    const counties = (d.counties_served || []).map((c) => `${_cwsTitle(c)} County`).join(', ');
+    let served = [cityTxt, counties].filter(Boolean).join(' · ');
+    if (!served) served = d.is_tribal ? 'Tribal water system, regulated directly by EPA' : 'EPA lists no place served';
+
+    // 3. source in plain words
+    const src = d.source || {};
+    const srcTxt = src.plain
+      ? `${esc(src.plain)}${src.epa_label ? ` <span class="cws-sub">EPA's label: ${esc(src.epa_label)}</span>` : ''}`
+      : '<span class="cws-nodesc">EPA lists no water source for this system.</span>';
+
+    // 4. violations — health-based first, paperwork clearly apart
+    const group = (g) => {
+      const when = g.first && g.last && g.first !== g.last
+        ? `${_cwsMonth(g.first)} to ${_cwsMonth(g.last)}` : _cwsMonth(g.last || g.first);
+      const state_ = g.unresolved
+        ? `<span class="cws-st-open">${g.unresolved} not yet resolved</span> (EPA status: ${esc(g.unresolved_status.join(', '))})`
+        : 'resolved';
+      const cat = g.category
+        ? (g.category.code === 'MCL' ? glossSpan(g.category.described || 'MCL', 'MCL')
+          : g.category.code === 'TT' ? glossSpan(g.category.described || 'TT', 'treatment technique')
+          : esc(g.category.described || g.category.code)) : '';
+      return `<li><b>${_cwsCoded(g.contaminant, 'contaminant')}</b>: ${_cwsCoded(g.violation, 'violation')}`
+        + `<span class="cws-sub">${pl(g.n, 'violation', 'violations')}${when ? ` · ${when}` : ''} · ${state_}</span>`
+        + `<span class="cws-sub">${cat}${g.rule ? ` · EPA rule: ${esc(g.rule)}` : ''}</span></li>`;
+    };
+    const groups = v.health_groups || [];
+    const openGroups = groups.filter((g) => g.unresolved);
+    const shown = groups.slice(0, 6);
+    let vio = '';
+    if (v.health_unresolved) {
+      vio += `<div class="cws-open"><b>⚠ ${pl(v.health_unresolved, 'health-based violation is', 'health-based violations are')} not yet resolved</b>`
+        + `<br>${openGroups.map((g) => `${_cwsCoded(g.contaminant, 'contaminant')}, since ${_cwsMonth(g.first)}`).join('<br>')}</div>`;
+    }
+    const hbTerm = glossSpan(v.health === 1 ? 'health-based violation' : 'health-based violations', 'health-based violation');
+    vio += `<div class="cws-hb"><b>${v.health.toLocaleString()}</b> ${hbTerm} on record`
+      + (v.health ? ` <span class="cws-sub">${v.health_unresolved} not yet resolved, ${v.health - v.health_unresolved} resolved</span>` : '') + '</div>';
+    if (shown.length) {
+      vio += `<ul>${shown.map(group).join('')}</ul>`;
+      if (groups.length > shown.length) vio += `<div class="cws-sub">and ${groups.length - shown.length} more kinds</div>`;
+    }
+    if (v.other) {
+      const top = (v.other_top || []).map((t) => `${_cwsCoded(t.violation, 'violation')} (${t.n})`).join('; ');
+      vio += `<div class="cws-paper"><b>${v.other.toLocaleString()}</b> other ${v.other === 1 ? 'violation is' : 'violations are'} `
+        + `${glossSpan('paperwork', 'monitoring and reporting violation')}, not contamination: a missed test, a late report or a missing notice. `
+        + 'A missed test does mean the water went unchecked for that period.'
+        + (top ? `<span class="cws-sub">Most common: ${top}</span>` : '') + '</div>';
+    } else if (v.health) {
+      vio += '<div class="cws-paper">No monitoring or reporting (paperwork) violations on record.</div>';
+    }
+    if (!v.total) {
+      vio += '<div class="cws-paper">No violations of any kind on record. That is not the same as no contamination: '
+        + 'it means nothing crossed a legal threshold, or nobody tested.</div>';
+    }
+
+    const c = state.cws.coverage;
+    const cov = c ? `Only ${c.community_mapped.toLocaleString()} of Michigan's ${c.active_systems_all_types.toLocaleString()} public water systems are on this map, `
+      + 'so no dot does not mean no water system. ' : '';
+    return `<div class="cws-popup">
+      <div class="cws-tag">${glossSpan('Community water system', 'community water system')}${d.owner ? ` · ${esc(d.owner)}` : ''}${d.wholesaler ? ' · sells water to other systems' : ''}</div>
+      <h4>${esc(d.name)}</h4>
+      <div class="cws-served">Serves: ${esc(served)}</div>
+      <div class="cws-nums"><div><b>${n(d.population)}</b><span>people served</span></div>
+        <div><b>${n(d.connections)}</b><span>service connections</span></div></div>
+      <div class="cws-src"><span class="k">Where the water comes from:</span> ${srcTxt}</div>
+      <div class="cws-h">Drinking-water violations${v.first ? ` <span class="cws-sub">EPA records for this system, ${v.first.slice(0, 4)} to ${v.last.slice(0, 4)}</span>` : ''}</div>
+      ${vio}
+      <div class="cws-id"><span class="k">EPA's ID for this system (${glossSpan('PWSID')}):</span> <code>${esc(d.pwsid)}</code></div>
+      <div class="cws-foot">${cov}The dot is the address EPA has on file, not the area served. EPA's record runs 4 to 5 months behind. Source: EPA ${glossSpan('SDWIS')}.</div>
+    </div>`;
+  }
+
   function renderCountyContamination(c) {
     const el = $('county-contam-list');
     const count = $('county-contam-count');
@@ -7002,6 +7213,16 @@
         state.spraying.showMarkers = e.target.checked;
         if (e.target.checked) await loadSprayingPrograms();
         renderSprayingMarkers();
+      });
+    }
+
+    // Community water systems (independent overlay).
+    const cwsToggle = $('cws-systems');
+    if (cwsToggle) {
+      cwsToggle.addEventListener('change', async (e) => {
+        state.cws.showMarkers = e.target.checked;
+        if (e.target.checked) await loadCws();
+        renderCwsMarkers();
       });
     }
 
@@ -8445,6 +8666,7 @@
              ['m', 'air-f-pm10'], ['n', 'air-f-no2'], ['b', 'air-f-pb'], ['c', 'air-f-co']] },
     { c: 'sp',  cb: 'spraying-programs' },
     { c: 'ca',  cb: 'coal-ash-sites' },
+    { c: 'cws', cb: 'cws-systems' },
     { c: 'wr',  cb: 'wind-roses' },
     { c: 'wd',  cb: 'wind-drift' },
     { c: 'wz',  cb: 'wind-driftzone' },
